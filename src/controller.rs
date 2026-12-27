@@ -4,6 +4,7 @@ use crate::gui_bridge::{GuiBridge, GuiEvent};
 use crate::net_link::{NetCommand, NetEvent};
 use crate::protocol::ServerMessage;
 use crate::state_machine::SystemState;
+use crate::wakeword::WakeEvent;
 use serde_json;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -75,6 +76,27 @@ impl CoreController {
                 }
             }
         }
+    }
+
+    /// 处理本地语音唤醒事件：主动向服务端发起一轮聆听
+    pub async fn handle_wake_event(&mut self, _event: WakeEvent) {
+        log::info!("Wake word detected; opening a new listening session");
+        // 如果正在播报 TTS，先打断当前播报，再聆听
+        if self.state == SystemState::Speaking {
+            let session_id = self.current_session_id.as_deref().unwrap_or("");
+            let abort_cmd = format!(
+                r#"{{"session_id":"{}","type":"abort"}}"#,
+                session_id
+            );
+            if let Err(e) = self.net_tx.send(NetCommand::SendText(abort_cmd)).await {
+                log::error!("Failed to send abort command: {}", e);
+            }
+            self.should_mute_mic = false;
+            self.state = SystemState::Idle;
+            self.broadcast_state();
+        }
+        let mode = self.config.wakeword.listen_mode.clone();
+        self.send_listen_command(&mode).await;
     }
 
     // 处理来自服务器的文本消息
@@ -213,16 +235,21 @@ impl CoreController {
         }
     }
 
-    // 发送自动监听命令
-    async fn send_auto_listen_command(&self) {
+    // 发送指定模式的监听开始命令（auto: 服务端 VAD 判定；manual: 手动按键式）
+    async fn send_listen_command(&self, mode: &str) {
         let session_id = self.current_session_id.as_deref().unwrap_or("");
         let listen_cmd = format!(
-            r#"{{"session_id":"{}","type":"listen","state":"start","mode":"auto"}}"#,
-            session_id
+            r#"{{"session_id":"{}","type":"listen","state":"start","mode":"{}"}}"#,
+            session_id, mode
         );
         if let Err(e) = self.net_tx.send(NetCommand::SendText(listen_cmd)).await {
-            log::error!("Failed to send loop listen command: {}", e);
+            log::error!("Failed to send listen start command: {}", e);
         }
+    }
+
+    // 发送自动监听命令
+    async fn send_auto_listen_command(&self) {
+        self.send_listen_command("auto").await;
     }
 
     // 处理来自 AudioBridge 的事件

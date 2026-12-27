@@ -13,6 +13,11 @@ struct Config {
     hello_message: HelloMessage,
     features: Features,
     mcp: serde_json::Value,
+    // 新增可选配置段：不存在时传空对象，由运行时结构体的 serde(default) 补默认值
+    #[serde(default)]
+    wifi: Option<toml::Value>,
+    #[serde(default)]
+    wakeword: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -159,6 +164,20 @@ fn main() {
     // MCP配置
     let mcp_json = serde_json::to_string(&config.mcp).expect("Failed to serialize mcp config");
     println!("cargo:rustc-env=MCP_CONFIG_JSON={}", mcp_json);
+
+    // WiFi 配网配置
+    let wifi_json = match &config.wifi {
+        Some(v) => serde_json::to_string(v).expect("Failed to serialize wifi config"),
+        None => "{}".to_string(),
+    };
+    println!("cargo:rustc-env=WIFI_CONFIG_JSON={}", wifi_json);
+
+    // 语音唤醒配置
+    let wakeword_json = match &config.wakeword {
+        Some(v) => serde_json::to_string(v).expect("Failed to serialize wakeword config"),
+        None => "{}".to_string(),
+    };
+    println!("cargo:rustc-env=WAKEWORD_CONFIG_JSON={}", wakeword_json);
 
     // 交叉编译配置
     let target = env::var("TARGET").unwrap_or_default();

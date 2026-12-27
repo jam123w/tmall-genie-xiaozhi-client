@@ -8,6 +8,8 @@ mod mcp_gateway;
 mod net_link;
 mod protocol;
 mod state_machine;
+mod wakeword;
+mod wifi_provision;
 
 use audio_bridge::{AudioBridge, AudioEvent};
 use config::Config;
@@ -16,6 +18,7 @@ use gui_bridge::{GuiBridge, GuiEvent};
 
 use mac_address::get_mac_address;
 use net_link::{NetCommand, NetEvent, NetLink};
+use wakeword::{WakeEvent, WakeWordDetector};
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::mpsc;
@@ -67,6 +70,11 @@ async fn main() -> anyhow::Result<()> {
         if let Err(e) = config.save() {
             log::error!("Failed to persist updated config: {}", e);
         }
+    }
+
+    // WiFi 配网：未连接时启动本地配网门户（需 wifi.enabled = true）
+    if let Err(e) = wifi_provision::ensure_connected(&config.wifi).await {
+        log::error!("WiFi 配网未完成: {:#}", e);
     }
 
     // 初始化 MCP Gateway 工具箱
@@ -145,6 +153,13 @@ async fn main() -> anyhow::Result<()> {
         net_link.run().await;
     });
 
+    // 语音唤醒：后台监听唤醒引擎，命中后通过 channel 通知主循环
+    let (tx_wake_event, mut rx_wake_event) = mpsc::channel::<WakeEvent>(8);
+    let wake_detector = WakeWordDetector::new(config.wakeword.clone(), tx_wake_event);
+    tokio::spawn(async move {
+        wake_detector.run().await;
+    });
+
     // 启动音频桥（内置音频系统，无需外部进程）
     let audio_bridge = Arc::new(AudioBridge::start(&config, tx_audio_event)?);
 
@@ -167,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
             Some(event) = rx_net_event.recv() => controller.handle_net_event(event).await,
             Some(event) = rx_audio_event.recv() => controller.handle_audio_event(event).await,
             Some(event) = rx_gui_event.recv() => controller.handle_gui_event(event).await,
+            Some(event) = rx_wake_event.recv() => controller.handle_wake_event(event).await,
         }
     }
     Ok(())

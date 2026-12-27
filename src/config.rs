@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fs, path::Path};
 use uuid::Uuid;
 use crate::mcp_gateway::ExternalToolConfig;
+use crate::wakeword::WakeWordConfig;
+use crate::wifi_provision::WifiConfig;
 
 const CONFIG_FILE_NAME: &str = "xiaozhi_config.json";
 
@@ -82,6 +84,14 @@ pub struct Config {
 
     // MCP配置
     pub mcp: McpConfig,
+
+    // WiFi 配网配置（旧配置文件缺省时用默认值：不启用）
+    #[serde(default)]
+    pub wifi: WifiConfig,
+
+    // 语音唤醒配置（旧配置文件缺省时用默认值：不启用）
+    #[serde(default)]
+    pub wakeword: WakeWordConfig,
 }
 
 impl Config {
@@ -161,6 +171,14 @@ impl Config {
             // MCP配置
             mcp: serde_json::from_str(env!("MCP_CONFIG_JSON"))
                 .map_err(|_| "Failed to parse MCP_CONFIG_JSON")?,
+
+            // WiFi 配网配置
+            wifi: serde_json::from_str(env!("WIFI_CONFIG_JSON"))
+                .map_err(|_| "Failed to parse WIFI_CONFIG_JSON")?,
+
+            // 语音唤醒配置
+            wakeword: serde_json::from_str(env!("WAKEWORD_CONFIG_JSON"))
+                .map_err(|_| "Failed to parse WAKEWORD_CONFIG_JSON")?,
         })
     }
 
@@ -194,6 +212,27 @@ impl Config {
                 "配置错误：播放采样率 {}Hz 不合法 (支持 8000-192000)",
                 self.playback_sample_rate
             );
+        }
+
+        // 校验 WiFi 配网端口格式
+        if self.wifi.enabled && !self.wifi.portal_bind.contains(':') {
+            anyhow::bail!(
+                "配置错误：wifi.portal_bind={:?} 需要形如 0.0.0.0:80 的监听地址",
+                self.wifi.portal_bind
+            );
+        }
+
+        // 校验唤醒 listen_mode
+        if self.wakeword.enabled {
+            if self.wakeword.external_cmd.trim().is_empty() {
+                anyhow::bail!("配置错误：wakeword.external_cmd 不能为空");
+            }
+            if !matches!(self.wakeword.listen_mode.as_str(), "auto" | "manual") {
+                anyhow::bail!(
+                    "配置错误：wakeword.listen_mode={:?} 只能是 auto 或 manual",
+                    self.wakeword.listen_mode
+                );
+            }
         }
 
         Ok(())

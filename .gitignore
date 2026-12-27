@@ -20,3 +20,6 @@ xiaozhi-esp32/
 
 # 忽略日志文件
 *.log
+# KWS 模型与二进制（体积大，不入库）
+/models/
+sherpa-onnx-keyword-spotter

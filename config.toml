@@ -60,3 +60,32 @@ timeout_ms = 5000
 [mcp.tools.input_schema]
 type = "object"
 [mcp.tools.input_schema.properties]
+
+# ===== 以下为天猫精灵方糖适配新增配置（上游原本没有） =====
+
+# WiFi 配网（需要设备系统里有 wpa_supplicant / wpa_cli）
+[wifi]
+# 是否启用启动时 WiFi 检测 + 网页配网门户
+enabled = false
+# 无线网卡接口名（方糖上通常是 wlan0）
+interface = "wlan0"
+# 未连接 WiFi 时是否自动启动本地网页配网门户
+auto_provision = true
+# 配网门户监听地址；手机浏览器访问 http://<设备IP>/ 提交 SSID 和密码
+portal_bind = "0.0.0.0:80"
+# 配网等待超时（秒）
+portal_timeout_secs = 300
+
+# 语音唤醒（外部 KWS 进程适配，推荐 sherpa-onnx）
+[wakeword]
+# 是否启用唤醒词监听；启用后建议把 [features] auto_listen 设为 false
+# （否则连上服务器就会自动进入聆听，无需唤醒词）
+enabled = false
+# 唤醒引擎命令（由 sh -c 执行），持续往 stdout 打印触发信息（包含唤醒词 / WAKE / DETECTED 均可）
+external_cmd = "./scripts/wakeword_sherpa_kws.sh"
+# 唤醒词（用于匹配外部进程输出，需与 KWS 模型里设置的一致）
+wake_word = "小智"
+# 两次唤醒最小间隔（毫秒）
+cooldown_ms = 1500
+# 唤醒后发送给小智服务端的 listen mode：auto 或 manual
+listen_mode = "auto"
