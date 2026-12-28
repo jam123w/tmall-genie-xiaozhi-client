@@ -103,6 +103,7 @@ jobs:
             https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2017.05-toolchains-1-1.tar.bz2
           tar -xjf /tmp/bootlin-armv7.tar.bz2 -C third_party/bootlin
           ls third_party/bootlin
+          ls third_party/bootlin/armv7-eabihf--glibc--stable/bin | head -10
 
       - name: Cache toolchain & C libraries
         uses: actions/cache@v4
@@ -112,7 +113,7 @@ jobs:
 
       - name: Build (armv7-unknown-linux-gnueabihf, legacy glibc)
         env:
-          CROSS_TOOLCHAIN_DIR: ${{ github.workspace }}/third_party/bootlin/armv7-eabihf--glibc--stable-2017.05-toolchains-1-1
+          CROSS_TOOLCHAIN_DIR: ${{ github.workspace }}/third_party/bootlin/armv7-eabihf--glibc--stable
           CROSS_COMPILER_PREFIX: arm-buildroot-linux-gnueabihf
         run: bash scripts/armv7-unknown-linux-gnueabihf/build.sh
 
