@@ -45,10 +45,16 @@ sudo apt-get install -y build-essential pkg-config libasound2-dev libopus-dev li
 # x86_64 本机调试
 cargo build --release
 
-# 方糖（aarch64-unknown-linux-gnu）交叉编译
+# 方糖原厂固件（armhf / glibc 2.23）交叉编译 —— GitHub Actions 已配置 Bootlin 旧 glibc 工具链
+# 本地构建需自行设置 CROSS_TOOLCHAIN_DIR 指向 Bootlin 2017.05 (glibc 2.24) 工具链
+CROSS_COMPILER_PREFIX=arm-buildroot-linux-gnueabihf bash scripts/armv7-unknown-linux-gnueabihf/build.sh
+# 产物：target/armv7-unknown-linux-gnueabihf/release/xiaozhi_linux_rs
+
+# 参考：其他 64 位 Linux 设备可用 aarch64 构建
 bash scripts/aarch64-unknown-linux-gnu/build.sh
-# 产物：target/aarch64-unknown-linux-gnu/release/xiaozhi_linux_rs
 ```
+
+> 方糖原厂系统是 32 位 armhf + glibc 2.23（见 `docs/TMALL_GENIE_ADAPT.md`），请使用 **armv7-unknown-linux-gnueabihf** 产物；部署脚本为 `scripts/tmall_genie/install.sh`（安装到 `/data/xiaozhi`，停用原厂语音/OTA 服务并注册 systemd 服务）。
 
 ### 2. 配置
 
@@ -101,6 +107,12 @@ listen_mode = "auto"          # auto | manual
 - 语音唤醒依赖外部进程；KWS 与客户端录音同时占用麦克风的问题目前需在脚本/流程层协调，后续可改为共享 PCM 或唤醒期间暂停 KWS；
 - WiFi 配网依赖系统自带 `wpa_supplicant`/`wpa_cli`，如固件没有需自行适配；
 - 上游未实现 MP3 下行解码；MCP、GUI 等能力与上游相同。
+
+## 方糖原厂固件适配（2026-12-28 新增）
+
+- 交叉编译目标切到 `armv7-unknown-linux-gnueabihf`（glibc 2.23 兼容，产物最高 GLIBC 符号 2.18）；
+- `[wifi]` 新增 `wpa_cli_bin`、`wpa_ctrl_dir`，默认自动探测 `/tmp/wpa_supplicant`（方糖固件路径）；
+- 新增 `scripts/tmall_genie/`：`install.sh` 部署脚本、`xiaozhi_config.json` 模板（`capture_device=plughw:0,2`、`playback_device=plughw:0,0`）。
 
 ## 致谢与许可
 

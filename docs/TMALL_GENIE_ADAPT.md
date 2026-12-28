@@ -137,3 +137,36 @@ WantedBy=multi-user.target
 - [ ] 停掉原厂语音守护进程与 OTA 后，系统不重启、不抢音频设备；
 - [ ] sherpa-onnx KWS 在 MT8516 上实时性可接受，唤醒后与主程序录音的设备占用互斥（当前版本需手动/脚本协调，后续可改为唤醒模块与音频桥共享 PCM 或由 KWS 进程独占释放）；
 - [ ] 小智服务端（自建 `xiaozhi-esp32-server`）激活、对话、TTS 全链路通过。
+---
+
+## 7. 原厂固件参考信息（来自 `tmall_oldbk.bin` 镜像与实机启动日志）
+
+> 来源：一份 `MT8516 / ailabs_c1 / China Mobile (C1_82584_TL_CMCC)` 双槽固件的去 OOB/ECC 逻辑镜像，以及实机启动日志。它帮助我们确认目标 rootfs 的环境；不同批次/零售版固件可能有差异，刷写前必须以实机为准。
+
+| 项目 | 内容 |
+| --- | --- |
+| rootfs 架构 | **32 位 ARM hardfloat (armhf)**，`/lib/ld-linux-armhf.so.3`，**glibc 2.23** |
+| 系统 | Yocto Poky 11.0.1 / systemd / 内核 4.4.22；`/` 只读，`/data` 为可写 UBI 卷 |
+| 运行时依赖 | 自带 `libasound.so.2`、`librt.so.1`、`libgcc_s.so.1` 等；**没有 libopus / libspeexdsp**（本项目的交叉编译已把 opus/speexdsp 静态链接，仅动态依赖 libasound.so.2；编译产物 GLIBC 符号 ≤ 2.18，可在 glibc 2.23 上运行） |
+| 串口 | 启动参数 `console=tty0 console=ttyS0,921600n1 earlycon=uart8250,mmio32,0x11005000 ...`；`serial-getty@ttyMT0.service` 默认启用；`/etc/shadow` 中 root 密码为空（能否登录取决于 getty/串口是否被固件限制） |
+| WiFi | `/usr/sbin/wpa_cli`、`/usr/sbin/wpa_supplicant` 均已内置；`/etc/wpa_supplicant.conf` 中 `ctrl_interface=/tmp/wpa_supplicant` |
+| 原厂自启服务 | `appmainprog`、`smartbox`、`ota`、`upgrade_app`、`6627_btservice`、`launcher_6627`、`ims`、`wmtd`、`factory` 等，会占用音频并自动 OTA |
+| 实机 ALSA 设备（启动日志） | card 0 `mt-snd-card`：播放 `00-00 DL1_Playback`（`plughw:0,0`），录音 `00-02 DMIC_Capture`（`plughw:0,2`） |
+| 输入设备 | `event0 mtk-kpd`（顶部实体按键，可作为按键唤醒备选）、`event1 as9050`（传感器） |
+
+### 部署步骤（armhf 版）
+
+```bash
+# 1. 编译/下载 armv7 产物（GitHub Actions 目标 armv7-unknown-linux-gnueabihf 使用旧 glibc 工具链）
+#    产物：target/armv7-unknown-linux-gnueabihf/release/xiaozhi_linux_rs
+
+# 2. 将产物和仓库 scripts/ 拷到设备（例如 /data/xiaozhi）
+# 3. 在设备上以 root 执行部署脚本（会停用原厂服务、安装 xiaozhi.service）
+sh scripts/tmall_genie/install.sh
+
+# 4. 修改 /data/xiaozhi/xiaozhi_config.json 里的 ws_url / ota_url 为自建小智服务端
+#    默认 capture_device=plughw:0,2, playback_device=plughw:0,0, wifi 自动探测 /tmp/wpa_supplicant
+journalctl -u xiaozhi -f
+```
+
+注意：如果启动日志显示 `ubi.mtd=9`，而参考镜像的 bootargs 是 `ubi.mtd=8`，说明分区表/固件分支不同，**不要把参考镜像直接刷到该设备**。
