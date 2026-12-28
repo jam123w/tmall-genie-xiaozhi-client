@@ -30,6 +30,9 @@ fn default_portal_timeout() -> u64 {
 fn default_true() -> bool {
     true
 }
+fn default_wpa_cli_bin() -> String {
+    "wpa_cli".to_string()
+}
 
 /// WiFi 配网配置（对应 config.toml 的 [wifi] 段）
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -45,6 +48,12 @@ pub struct WifiConfig {
     pub portal_bind: String,
     /// 门户等待超时（秒），超时后返回错误
     pub portal_timeout_secs: u64,
+    /// wpa_cli 可执行文件（默认在 PATH 中查找；方糖固件里通常是 /usr/sbin/wpa_cli）
+    pub wpa_cli_bin: String,
+    /// wpa_supplicant 控制目录（对应 wpa_cli -p）。
+    /// 留空自动探测：/tmp/wpa_supplicant、/run/wpa_supplicant、/var/run/wpa_supplicant。
+    /// 方糖原厂固件（/etc/wpa_supplicant.conf 中 ctrl_interface=/tmp/wpa_supplicant）会自动命中 /tmp/wpa_supplicant。
+    pub wpa_ctrl_dir: String,
 }
 
 impl Default for WifiConfig {
@@ -55,18 +64,38 @@ impl Default for WifiConfig {
             auto_provision: true,
             portal_bind: default_portal_bind(),
             portal_timeout_secs: default_portal_timeout(),
+            wpa_cli_bin: default_wpa_cli_bin(),
+            wpa_ctrl_dir: String::new(),
         }
     }
 }
 
+/// 解析 wpa_supplicant 控制目录：显式配置优先，否则按常见路径自动探测
+fn resolve_ctrl_dir(cfg: &WifiConfig) -> String {
+    if !cfg.wpa_ctrl_dir.trim().is_empty() {
+        return cfg.wpa_ctrl_dir.trim().to_string();
+    }
+    for cand in [
+        "/tmp/wpa_supplicant",
+        "/run/wpa_supplicant",
+        "/var/run/wpa_supplicant",
+    ] {
+        if std::path::Path::new(cand).exists() {
+            return cand.to_string();
+        }
+    }
+    "/var/run/wpa_supplicant".to_string()
+}
+
 /// 执行一条 wpa_cli 命令，返回 stdout；命令失败或输出以 FAIL 开头则报错
-fn wpa_cli(iface: &str, args: &[&str]) -> Result<String> {
-    let mut full_args = vec!["-i", iface];
+fn wpa_cli(cfg: &WifiConfig, args: &[&str]) -> Result<String> {
+    let ctrl_dir = resolve_ctrl_dir(cfg);
+    let mut full_args = vec!["-i", cfg.interface.as_str(), "-p", ctrl_dir.as_str()];
     full_args.extend_from_slice(args);
-    let output = Command::new("wpa_cli")
+    let output = Command::new(&cfg.wpa_cli_bin)
         .args(&full_args)
         .output()
-        .with_context(|| format!("无法执行 wpa_cli {:?}", full_args))?;
+        .with_context(|| format!("无法执行 {} {:?}", cfg.wpa_cli_bin, full_args))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !output.status.success() {
@@ -79,18 +108,18 @@ fn wpa_cli(iface: &str, args: &[&str]) -> Result<String> {
 }
 
 /// 当前是否已连上某个 WiFi（wpa_state=COMPLETED）
-pub fn is_connected(iface: &str) -> bool {
-    match wpa_cli(iface, &["status"]) {
+pub fn is_connected(cfg: &WifiConfig) -> bool {
+    match wpa_cli(cfg, &["status"]) {
         Ok(out) => out.contains("wpa_state=COMPLETED"),
         Err(_) => false,
     }
 }
 
 /// 扫描附近 WiFi，返回 SSID 列表（去重、去掉隐藏网络空名）
-pub fn scan(iface: &str) -> Result<Vec<String>> {
-    let _ = wpa_cli(iface, &["scan"])?;
+pub fn scan(cfg: &WifiConfig) -> Result<Vec<String>> {
+    let _ = wpa_cli(cfg, &["scan"])?;
     std::thread::sleep(Duration::from_secs(2));
-    let out = wpa_cli(iface, &["scan_results"])?;
+    let out = wpa_cli(cfg, &["scan_results"])?;
     let mut ssids = Vec::new();
     for line in out.lines().skip(1) {
         // 格式: bssid \t frequency \t signal \t flags \t ssid
@@ -105,30 +134,30 @@ pub fn scan(iface: &str) -> Result<Vec<String>> {
 }
 
 /// 使用 wpa_cli 添加并选择一个网络，成功后保存配置
-pub fn connect(iface: &str, ssid: &str, password: &str) -> Result<()> {
+pub fn connect(cfg: &WifiConfig, ssid: &str, password: &str) -> Result<()> {
     if ssid.trim().is_empty() {
         bail!("SSID 不能为空");
     }
 
-    let net_id = wpa_cli(iface, &["add_network"])?;
+    let net_id = wpa_cli(cfg, &["add_network"])?;
     let net_id = net_id.as_str();
 
     // wpa_cli 的参数里 SSID / PSK 需要带双引号（引号内特殊字符用反斜杠转义）
     let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let ssid_arg = format!("\"{}\"", escape(ssid));
-    wpa_cli(iface, &["set_network", net_id, "ssid", ssid_arg.as_str()])?;
+    wpa_cli(cfg, &["set_network", net_id, "ssid", ssid_arg.as_str()])?;
 
     if password.is_empty() {
-        wpa_cli(iface, &["set_network", net_id, "key_mgmt", "NONE"])?;
+        wpa_cli(cfg, &["set_network", net_id, "key_mgmt", "NONE"])?;
     } else {
         let psk_arg = format!("\"{}\"", escape(password));
-        wpa_cli(iface, &["set_network", net_id, "psk", psk_arg.as_str()])?;
+        wpa_cli(cfg, &["set_network", net_id, "psk", psk_arg.as_str()])?;
     }
 
-    wpa_cli(iface, &["enable_network", net_id])?;
-    wpa_cli(iface, &["select_network", net_id])?;
+    wpa_cli(cfg, &["enable_network", net_id])?;
+    wpa_cli(cfg, &["select_network", net_id])?;
     // 尽量保存，避免重启后丢失；只读文件系统下失败不影响本次连接
-    if let Err(e) = wpa_cli(iface, &["save_config"]) {
+    if let Err(e) = wpa_cli(cfg, &["save_config"]) {
         log::warn!("wpa_cli save_config 失败（不影响当前连接）: {}", e);
     }
 
@@ -137,7 +166,7 @@ pub fn connect(iface: &str, ssid: &str, password: &str) -> Result<()> {
     // 等待最多 20 秒确认连接结果
     for _ in 0..20 {
         std::thread::sleep(Duration::from_secs(1));
-        if is_connected(iface) {
+        if is_connected(cfg) {
             log::info!("WiFi 连接成功: {}", ssid);
             return Ok(());
         }
@@ -198,8 +227,8 @@ fn send_http(stream: &mut std::net::TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn portal_page(iface: &str) -> String {
-    let scan_list = match scan(iface) {
+fn portal_page(cfg: &WifiConfig) -> String {
+    let scan_list = match scan(cfg) {
         Ok(list) if !list.is_empty() => list
             .iter()
             .map(|s| {
@@ -245,7 +274,7 @@ fn handle_client(mut stream: std::net::TcpStream, cfg: &WifiConfig) {
     log::info!("[wifi-portal] {} {}", method, path);
 
     if method == "GET" && (path == "/" || path == "/index.html") {
-        send_http(&mut stream, "200 OK", &portal_page(&cfg.interface));
+        send_http(&mut stream, "200 OK", &portal_page(cfg));
         return;
     }
 
@@ -261,7 +290,7 @@ fn handle_client(mut stream: std::net::TcpStream, cfg: &WifiConfig) {
         };
         let password = parse_form(body, "password").unwrap_or_default();
 
-        let html = match connect(&cfg.interface, &ssid, &password) {
+        let html = match connect(cfg, &ssid, &password) {
             Ok(()) => format!(
                 "<h3>✅ 已连接：{}</h3><p>设备将自动继续启动，可以关闭本页面。</p>",
                 ssid
@@ -291,7 +320,7 @@ pub fn run_portal(cfg: &WifiConfig) -> Result<()> {
     );
 
     while Instant::now() < deadline {
-        if is_connected(&cfg.interface) {
+        if is_connected(cfg) {
             log::info!("WiFi 已连接，关闭配网门户");
             return Ok(());
         }
@@ -316,9 +345,13 @@ pub async fn ensure_connected(cfg: &WifiConfig) -> Result<()> {
         return Ok(());
     }
     let cfg_clone = cfg.clone();
-    let already = tokio::task::spawn_blocking(move || is_connected(&cfg_clone.interface)).await?;
+    let already = tokio::task::spawn_blocking(move || is_connected(&cfg_clone)).await?;
     if already {
-        log::info!("WiFi 已连接（{}），无需配网", cfg.interface);
+        log::info!(
+            "WiFi 已连接（{}，wpa_cli 控制目录 {}），无需配网",
+            cfg.interface,
+            resolve_ctrl_dir(cfg)
+        );
         return Ok(());
     }
     if !cfg.auto_provision {

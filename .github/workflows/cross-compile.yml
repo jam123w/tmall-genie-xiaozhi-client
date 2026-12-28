@@ -96,14 +96,32 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y wget make pkg-config libasound2-dev
 
+      - name: Download legacy glibc armv7 toolchain (Bootlin 2017.05, glibc 2.24)
+        run: |
+          mkdir -p third_party/bootlin
+          curl -fsSL -o /tmp/bootlin-armv7.tar.bz2 \
+            https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2017.05-toolchains-1-1.tar.bz2
+          tar -xjf /tmp/bootlin-armv7.tar.bz2 -C third_party/bootlin
+          ls third_party/bootlin
+
       - name: Cache toolchain & C libraries
         uses: actions/cache@v4
         with:
           path: third_party/armv7-unknown-linux-gnueabihf
           key: gnu-armv7-toolchain-v2
 
-      - name: Build (armv7-unknown-linux-gnueabihf)
+      - name: Build (armv7-unknown-linux-gnueabihf, legacy glibc)
+        env:
+          CROSS_TOOLCHAIN_DIR: ${{ github.workspace }}/third_party/bootlin/armv7-eabihf--glibc--stable-2017.05-toolchains-1-1
+          CROSS_COMPILER_PREFIX: arm-buildroot-linux-gnueabihf
         run: bash scripts/armv7-unknown-linux-gnueabihf/build.sh
+
+      - name: Check GLIBC symbol requirements
+        run: |
+          BIN=target/armv7-unknown-linux-gnueabihf/release/xiaozhi_linux_rs
+          file "$BIN"
+          readelf -d "$BIN" | grep NEEDED || true
+          readelf -W -V "$BIN" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | uniq || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

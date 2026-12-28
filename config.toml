@@ -75,6 +75,12 @@ auto_provision = true
 portal_bind = "0.0.0.0:80"
 # 配网等待超时（秒）
 portal_timeout_secs = 300
+# wpa_cli 可执行文件；方糖原厂固件在 /usr/sbin/wpa_cli（PATH 找不到时可写绝对路径）
+wpa_cli_bin = "wpa_cli"
+# wpa_supplicant 控制目录（wpa_cli -p）；留空自动探测
+# /tmp/wpa_supplicant、/run/wpa_supplicant、/var/run/wpa_supplicant
+# 方糖原厂固件 /etc/wpa_supplicant.conf 配置的是 ctrl_interface=/tmp/wpa_supplicant，会自动命中
+wpa_ctrl_dir = ""
 
 # 语音唤醒（外部 KWS 进程适配，推荐 sherpa-onnx）
 [wakeword]
