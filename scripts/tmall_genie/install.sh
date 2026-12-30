@@ -52,12 +52,21 @@ if [ -f "$REPO_ROOT/scripts/mcp_iot_fallback.sh" ]; then
   cp -f "$REPO_ROOT/scripts/mcp_iot_fallback.sh" "$INSTALL_DIR/scripts/mcp_iot_fallback.sh"
   chmod 755 "$INSTALL_DIR/scripts/mcp_iot_fallback.sh"
 fi
+if [ -f "$SCRIPT_DIR/audio_init.sh" ]; then
+  cp -f "$SCRIPT_DIR/audio_init.sh" "$INSTALL_DIR/audio_init.sh"
+  chmod 755 "$INSTALL_DIR/audio_init.sh"
+fi
 
 if [ ! -f "$INSTALL_DIR/xiaozhi_config.json" ]; then
   cp -f "$SCRIPT_DIR/xiaozhi_config.json" "$INSTALL_DIR/xiaozhi_config.json"
   echo "已生成配置模板: $INSTALL_DIR/xiaozhi_config.json（请修改 ws_url / ota_url 为你的小智服务端地址）"
 else
   echo "保留已有配置: $INSTALL_DIR/xiaozhi_config.json"
+fi
+
+# 方糖 C1 的外放依赖 MT8516 内部 ADDA 模拟通路，systemd 启动客户端前先配置混音器
+if [ -x "$INSTALL_DIR/audio_init.sh" ]; then
+  "$INSTALL_DIR/audio_init.sh" || true
 fi
 
 echo "== 2. 音频/串口环境自检 =="
@@ -103,6 +112,7 @@ Wants=network-online.target
 
 [Service]
 WorkingDirectory=$INSTALL_DIR
+ExecStartPre=$INSTALL_DIR/audio_init.sh
 ExecStart=$INSTALL_DIR/xiaozhi_linux_rs
 Restart=always
 RestartSec=3
