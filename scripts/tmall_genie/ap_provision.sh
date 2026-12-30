@@ -44,7 +44,7 @@ sleep 1
 ifconfig wlan0 down 2>/dev/null
 
 # 通过 MTK 私有节点切到 AP 模式，驱动会创建 ap0 接口。
-echo AP > /dev/wmtWifi
+echo A > /dev/wmtWifi
 sleep 2
 ifconfig ap0 up
 ifconfig ap0 192.168.188.1 netmask 255.255.255.0
