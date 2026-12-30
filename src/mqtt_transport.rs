@@ -31,7 +31,7 @@ pub struct MqttConfig {
     pub keepalive: u16,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
 struct OtaResponse {
     mqtt: Option<OtaMqtt>,
 }
