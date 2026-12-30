@@ -36,4 +36,4 @@ exec "$KWS_BIN" \
   --model-type=zipformer2 \
   --provider="$KWS_PROVIDER" \
   --num-threads="$KWS_THREADS" \
-  "$KWS_DEVICE"
+  "$KWS_DEVICE" 2>&1
