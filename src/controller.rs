@@ -61,13 +61,13 @@ impl CoreController {
             NetEvent::Text(text) => self.process_server_text(text).await,
             NetEvent::Binary(data) => self.process_server_audio(data).await,
             NetEvent::Connected => {
-                log::info!("WebSocket Connected");
+                log::info!("Network Connected (MQTT)");
                 if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
                     log::error!("Failed to send to GUI: {}", e);
                 }
             }
             NetEvent::Disconnected => {
-                log::info!("WebSocket Disconnected");
+                log::info!("Network Disconnected (MQTT)");
                 self.should_mute_mic = false;
                 self.state = SystemState::NetworkError;
                 self.broadcast_state();

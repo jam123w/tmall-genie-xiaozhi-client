@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn default_iface() -> String {
     "wlan0".to_string()
@@ -25,7 +25,7 @@ fn default_portal_bind() -> String {
     "0.0.0.0:80".to_string()
 }
 fn default_portal_timeout() -> u64 {
-    300
+    0
 }
 fn default_true() -> bool {
     true
@@ -46,7 +46,7 @@ pub struct WifiConfig {
     pub auto_provision: bool,
     /// 配网门户监听地址（0.0.0.0:80 表示监听所有网卡的 80 端口）
     pub portal_bind: String,
-    /// 门户等待超时（秒），超时后返回错误
+    /// 兼容旧配置保留；当前配网门户不限时等待，不会因超时自动退出重试
     pub portal_timeout_secs: u64,
     /// wpa_cli 可执行文件（默认在 PATH 中查找；方糖固件里通常是 /usr/sbin/wpa_cli）
     pub wpa_cli_bin: String,
@@ -307,19 +307,18 @@ fn handle_client(mut stream: std::net::TcpStream, cfg: &WifiConfig) {
     send_http(&mut stream, "404 Not Found", "<h3>404</h3>");
 }
 
-/// 启动网页配网门户（阻塞直到连接成功或超时）
+/// 启动网页配网门户（阻塞直到连接成功，不限时等待）
 pub fn run_portal(cfg: &WifiConfig) -> Result<()> {
     let listener = TcpListener::bind(&cfg.portal_bind)
         .with_context(|| format!("配网门户绑定失败: {}", cfg.portal_bind))?;
     listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + Duration::from_secs(cfg.portal_timeout_secs.max(1));
     log::info!(
-        "📶 WiFi 未连接，配网门户已启动: http://{} (网卡 {})",
+        "📶 WiFi 未连接，配网门户已启动: http://{} (网卡 {})，将一直等待配网不超时退出",
         cfg.portal_bind,
         cfg.interface
     );
 
-    while Instant::now() < deadline {
+    loop {
         if is_connected(cfg) {
             log::info!("WiFi 已连接，关闭配网门户");
             return Ok(());
@@ -332,10 +331,6 @@ pub fn run_portal(cfg: &WifiConfig) -> Result<()> {
             Err(e) => return Err(e).context("配网门户 accept 失败"),
         }
     }
-    bail!(
-        "WiFi 配网超时（{} 秒内未连接成功）",
-        cfg.portal_timeout_secs
-    )
 }
 
 /// 主程序启动时调用：确保设备已连上 WiFi（未连接时启动配网门户）

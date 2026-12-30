@@ -3,42 +3,34 @@ use tokio::sync::mpsc;
 use anyhow::Result;
 
 use super::alsa_device;
-use super::opus_codec::OpusEncoder;
-use super::speex::Preprocessor;
 use super::audio_system::AudioConfig;
+use super::echo_ref::EchoReference;
+use super::frontend::AudioFrontEnd;
+use super::opus_codec::OpusEncoder;
 
 pub fn record_thread(
     config: &AudioConfig,
     opus_tx: mpsc::Sender<Vec<u8>>,
     running: &AtomicBool,
+    echo_ref: EchoReference,
 ) -> Result<()> {
     // 1. Open ALSA capture device
     let (pcm, params) =
         alsa_device::open_capture(&config.capture_device, config.sample_rate, config.channels)?;
 
     let actual_rate = params.sample_rate;
-    let actual_channels = params.channels;
-    let period_size = params.period_size;
+    let actual_channels = params.channels.max(1);
+    let period_size = params.period_size.max(1);
 
-    // 2. Initialize Speex preprocessors (one per channel for independent denoise/AGC)
-    let mut preprocessors: Vec<Preprocessor> = Vec::new();
-    for _ in 0..actual_channels {
-        let mut pp = Preprocessor::new(period_size, actual_rate)?;
-        pp.set_denoise(true);
-        pp.set_noise_suppress(-25);
-        pp.set_agc(true);
-        pp.set_agc_level(24000.0);
-        preprocessors.push(pp);
-    }
+    // 2. Initialize dual-mic front-end (beamforming + AEC + NS/AGC)
+    let mut frontend =
+        AudioFrontEnd::new(period_size, actual_rate, actual_channels, echo_ref)?;
 
-    // Per-channel buffers for splitting interleaved data
-    let mut channel_buffers: Vec<Vec<i16>> =
-        (0..actual_channels).map(|_| vec![0i16; period_size]).collect();
-
-    // 3. Initialize Opus encoder (with resampling + channel conversion)
+    // 3. Initialize Opus encoder. The front-end already produces mono PCM, so
+    //    input_channels=1 regardless of the ALSA capture channel count.
     let mut encoder = OpusEncoder::new(
         actual_rate,
-        actual_channels,
+        1,
         config.encode_frame_duration_ms,
         config.opus_sample_rate,
         config.opus_channels,
@@ -47,16 +39,21 @@ pub fn record_thread(
 
     let input_frame_samples = encoder.input_frame_samples();
 
-    // Accumulation buffer for PCM samples (i16)
+    // Accumulation buffer for processed mono PCM samples (i16)
     let mut accum_buf: Vec<i16> = Vec::with_capacity(input_frame_samples * 2);
+
+    // Per-channel buffers for splitting interleaved ALSA data
+    let mut channel_buffers: Vec<Vec<i16>> =
+        (0..actual_channels as usize).map(|_| vec![0i16; period_size]).collect();
 
     // ALSA read buffer (interleaved i16, one period)
     let mut read_buf = vec![0i16; period_size * actual_channels as usize];
+    let mut mono_frame: Vec<i16> = Vec::with_capacity(period_size);
 
     let io = pcm.io_i16()?;
 
     log::info!(
-        "Recording started: rate={}, ch={}, period={}, opus_frame_samples={}",
+        "Recording started: rate={}, ch={}, period={}, opus_frame_samples={}, frontend=2mic-beamform+aec+ns+agc",
         actual_rate,
         actual_channels,
         period_size,
@@ -67,6 +64,10 @@ pub fn record_thread(
         // Read one period from ALSA
         match io.readi(&mut read_buf) {
             Ok(frames) => {
+                let frames = frames.min(period_size);
+                if frames == 0 {
+                    continue;
+                }
                 // Split interleaved → per-channel
                 for i in 0..frames {
                     for ch in 0..actual_channels as usize {
@@ -75,22 +76,11 @@ pub fn record_thread(
                     }
                 }
 
-                // Run Speex preprocess on each channel independently
-                for ch in 0..actual_channels as usize {
-                    preprocessors[ch].process(&mut channel_buffers[ch][..frames]);
-                }
-
-                // Merge per-channel → interleaved
-                for i in 0..frames {
-                    for ch in 0..actual_channels as usize {
-                        read_buf[i * actual_channels as usize + ch] =
-                            channel_buffers[ch][i];
-                    }
-                }
+                // Dual-mic beamforming → AEC → NS/AGC → mono PCM
+                frontend.process(&channel_buffers, frames, &mut mono_frame);
 
                 // Accumulate processed PCM samples
-                accum_buf
-                    .extend_from_slice(&read_buf[..frames * actual_channels as usize]);
+                accum_buf.extend_from_slice(&mono_frame);
 
                 // Encode complete frames
                 while accum_buf.len() >= input_frame_samples {
@@ -116,6 +106,7 @@ pub fn record_thread(
             }
             Err(e) => {
                 log::warn!("ALSA capture error: {}, recovering...", e);
+                frontend.reset_echo();
                 if let Err(e2) = pcm.prepare() {
                     log::error!("Failed to recover PCM capture: {}", e2);
                     break;

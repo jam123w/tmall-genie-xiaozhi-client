@@ -10,6 +10,12 @@ pub struct SpeexPreprocessState {
     _private: [u8; 0],
 }
 
+/// Opaque type for SpeexEchoState
+#[repr(C)]
+pub struct SpeexEchoState {
+    _private: [u8; 0],
+}
+
 /// Opaque type for SpeexResamplerState
 #[repr(C)]
 pub struct SpeexResamplerState {
@@ -22,6 +28,9 @@ const SPEEX_PREPROCESS_SET_AGC: c_int = 2;
 const SPEEX_PREPROCESS_SET_AGC_LEVEL: c_int = 6;
 const SPEEX_PREPROCESS_SET_NOISE_SUPPRESS: c_int = 8;
 
+// Echo canceller request constants (speex/speex_echo.h)
+const SPEEX_ECHO_SET_SAMPLING_RATE: c_int = 24;
+
 // Resampler constants
 const SPEEX_RESAMPLER_QUALITY_DEFAULT: c_int = 4;
 const RESAMPLER_ERR_SUCCESS: c_int = 0;
@@ -33,6 +42,24 @@ unsafe extern "C" {
     fn speex_preprocess_run(st: *mut SpeexPreprocessState, x: *mut i16) -> c_int;
     fn speex_preprocess_ctl(
         st: *mut SpeexPreprocessState,
+        request: c_int,
+        ptr: *mut c_void,
+    ) -> c_int;
+
+    fn speex_echo_state_init(
+        frame_size: c_int,
+        filter_length: c_int,
+    ) -> *mut SpeexEchoState;
+    fn speex_echo_state_destroy(st: *mut SpeexEchoState);
+    fn speex_echo_state_reset(st: *mut SpeexEchoState);
+    fn speex_echo_cancellation(
+        st: *mut SpeexEchoState,
+        rec: *const i16,
+        play: *const i16,
+        out: *mut i16,
+    );
+    fn speex_echo_ctl(
+        st: *mut SpeexEchoState,
         request: c_int,
         ptr: *mut c_void,
     ) -> c_int;
@@ -138,6 +165,85 @@ impl Drop for Preprocessor {
     fn drop(&mut self) {
         unsafe {
             speex_preprocess_state_destroy(self.state);
+        }
+    }
+}
+
+// ======================== Echo Canceller (AEC) ========================
+
+/// Safe wrapper around SpeexEchoState used for acoustic echo cancellation.
+///
+/// The original Tmall Genie smartbox front-end uses the Speex echo canceller
+/// (see libaiengine's `speex_echo_ctl` strings); we reuse the same algorithm
+/// so speaker playback is removed from the microphone signal before NS/AGC.
+pub struct EchoCanceller {
+    state: *mut SpeexEchoState,
+    frame_size: usize,
+}
+
+unsafe impl Send for EchoCanceller {}
+
+impl EchoCanceller {
+    /// Create an echo canceller.
+    ///
+    /// * `frame_size`   - samples per channel per processing period
+    /// * `sample_rate`  - capture sample rate (Hz)
+    /// * `tail_ms`      - echo tail length to cover (ms)
+    pub fn new(frame_size: usize, sample_rate: u32, tail_ms: u32) -> anyhow::Result<Self> {
+        let filter_length = ((sample_rate as u64 * tail_ms as u64) / 1000)
+            .max(frame_size as u64) as c_int;
+        let state = unsafe {
+            speex_echo_state_init(frame_size as c_int, filter_length)
+        };
+        if state.is_null() {
+            anyhow::bail!("Failed to initialize speex echo canceller");
+        }
+        let mut rate = sample_rate as c_int;
+        let rc = unsafe {
+            speex_echo_ctl(
+                state,
+                SPEEX_ECHO_SET_SAMPLING_RATE,
+                &mut rate as *mut c_int as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            log::warn!(
+                "speex_echo_ctl(SET_SAMPLING_RATE={}) returned {}",
+                sample_rate,
+                rc
+            );
+        }
+        Ok(Self { state, frame_size })
+    }
+
+    /// Cancel echo from `rec` using the far-end reference `play`.
+    /// All three slices must be exactly `frame_size` samples long.
+    pub fn process(&mut self, rec: &[i16], play: &[i16], out: &mut [i16]) {
+        debug_assert_eq!(rec.len(), self.frame_size);
+        debug_assert_eq!(play.len(), self.frame_size);
+        debug_assert_eq!(out.len(), self.frame_size);
+        unsafe {
+            speex_echo_cancellation(
+                self.state,
+                rec.as_ptr(),
+                play.as_ptr(),
+                out.as_mut_ptr(),
+            );
+        }
+    }
+
+    /// Reset the adaptive filter (call after an ALSA XRUN / stream reset).
+    pub fn reset(&mut self) {
+        unsafe {
+            speex_echo_state_reset(self.state);
+        }
+    }
+}
+
+impl Drop for EchoCanceller {
+    fn drop(&mut self) {
+        unsafe {
+            speex_echo_state_destroy(self.state);
         }
     }
 }

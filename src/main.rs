@@ -5,6 +5,7 @@ mod config;
 mod controller;
 mod gui_bridge;
 mod mcp_gateway;
+mod mqtt_transport;
 mod net_link;
 mod protocol;
 mod state_machine;

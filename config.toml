@@ -73,8 +73,8 @@ interface = "wlan0"
 auto_provision = true
 # 配网门户监听地址；手机浏览器访问 http://<设备IP>/ 提交 SSID 和密码
 portal_bind = "0.0.0.0:80"
-# 配网等待超时（秒）
-portal_timeout_secs = 300
+# 兼容旧配置保留；当前配网门户不限时等待（0 = 一直等待），不会超时退出重试
+portal_timeout_secs = 0
 # wpa_cli 可执行文件；方糖原厂固件在 /usr/sbin/wpa_cli（PATH 找不到时可写绝对路径）
 wpa_cli_bin = "wpa_cli"
 # wpa_supplicant 控制目录（wpa_cli -p）；留空自动探测

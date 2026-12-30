@@ -10,8 +10,9 @@ use tokio::sync::mpsc;
 
 use anyhow::Result;
 
-use super::record::record_thread;
+use super::echo_ref::EchoReference;
 use super::play::play_thread;
+use super::record::record_thread;
 
 /// Audio system configuration.
 #[derive(Debug, Clone)]
@@ -63,8 +64,8 @@ impl Default for AudioConfig {
 
 /// The audio system manages recording and playback in dedicated OS threads.
 ///
-/// - Recording thread: ALSA capture → Speex preprocess → Opus encode → `opus_tx`
-/// - Playback thread: `opus_rx` → Opus decode → ALSA playback
+/// - Recording thread: ALSA capture → dual-mic beamforming → Speex AEC/NS/AGC → Opus encode → `opus_tx`
+/// - Playback thread: `opus_rx` → Opus decode → ALSA playback (also feeds the AEC reference buffer)
 pub struct AudioSystem {
     running: Arc<AtomicBool>,
     record_handle: Option<JoinHandle<()>>,
@@ -83,9 +84,10 @@ impl AudioSystem {
         opus_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
+        let echo_ref = EchoReference::new(config.sample_rate);
 
         log::info!(
-            "AudioSystem starting — capture: \"{}\", playback: \"{}\", rate: {}Hz, ch: {}, opus: {}Hz/{}ch",
+            "AudioSystem starting — capture: \"{}\", playback: \"{}\", rate: {}Hz, ch: {}, opus: {}Hz/{}ch, frontend=2mic-beamform+aec+ns+agc",
             config.capture_device,
             config.playback_device,
             config.sample_rate,
@@ -97,10 +99,11 @@ impl AudioSystem {
         let record_handle = {
             let running = running.clone();
             let config = config.clone();
+            let record_ref = echo_ref.clone();
             thread::Builder::new()
                 .name("audio-record".into())
                 .spawn(move || {
-                    if let Err(e) = record_thread(&config, opus_tx, &running) {
+                    if let Err(e) = record_thread(&config, opus_tx, &running, record_ref) {
                         log::error!("Recording thread error: {}", e);
                     }
                 })?
@@ -109,12 +112,13 @@ impl AudioSystem {
         let play_handle = {
             let running = running.clone();
             let config = config.clone();
+            let play_ref = echo_ref.clone();
             thread::Builder::new()
                 .name("audio-play".into())
                 .spawn(move || {
                     // Small delay to let capture device initialize first
                     thread::sleep(std::time::Duration::from_secs(1));
-                    if let Err(e) = play_thread(&config, opus_rx, &running) {
+                    if let Err(e) = play_thread(&config, opus_rx, &running, play_ref) {
                         log::error!("Playback thread error: {}", e);
                     }
                 })?

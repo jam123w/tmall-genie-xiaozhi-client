@@ -3,9 +3,10 @@ use tokio::sync::mpsc;
 use anyhow::Result;
 
 use super::alsa_device;
+use super::audio_system::AudioConfig;
+use super::echo_ref::{EchoReference, ReferenceTap};
 use super::opus_codec::OpusDecoder;
 use super::stream_decoder::StreamDecoder;
-use super::audio_system::AudioConfig;
 
 /// Factory function: create a decoder based on the configured playback format.
 fn create_decoder(
@@ -31,6 +32,7 @@ pub fn play_thread(
     config: &AudioConfig,
     mut opus_rx: mpsc::Receiver<Vec<u8>>,
     running: &AtomicBool,
+    echo_ref: EchoReference,
 ) -> Result<()> {
     // 1. Open ALSA playback device with configurable sample rate, channels, and period size
     let period_size_opt = if config.playback_period_size > 0 {
@@ -52,6 +54,9 @@ pub fn play_thread(
     // 2. Initialize decoder via factory pattern
     let mut decoder = create_decoder(config, actual_rate, actual_channels)?;
 
+    // 3. Tap decoded playback as far-end reference for capture-side AEC
+    let mut reference_tap = ReferenceTap::new(echo_ref, actual_rate, config.sample_rate)?;
+
     let io = pcm.io_i16()?;
 
     log::info!(
@@ -71,6 +76,10 @@ pub fn play_thread(
                         if pcm_data.is_empty() {
                             continue;
                         }
+                        // Feed the decoded playback into the AEC reference ring
+                        // before blocking on ALSA writes; the ring drains at the
+                        // capture rate and tracks the actual playback timeline.
+                        reference_tap.push_interleaved(&pcm_data, actual_channels);
                         // Write decoded PCM to ALSA with retry loop to handle
                         // short writes and XRUN recovery without losing frames.
                         let total_frames = pcm_data.len() / actual_channels as usize;
