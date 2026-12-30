@@ -1,9 +1,11 @@
 use crate::config::Config;
 use tokio::sync::mpsc;
-use crate::audio::{AudioConfig, AudioSystem};
+use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem};
 
 pub enum AudioEvent {
     AudioData(Vec<u8>),
+    SpeechStart,
+    SpeechEnd,
 }
 
 pub struct AudioBridge {
@@ -32,7 +34,7 @@ impl AudioBridge {
             playback_period_size: config.playback_period_size,
         };
 
-        let (opus_tx, mut opus_rx) = mpsc::channel::<Vec<u8>>(100);
+        let (cap_tx, mut cap_rx) = mpsc::channel::<AudioCaptureEvent>(200);
         let (play_tx, play_rx) = mpsc::channel::<Vec<u8>>(100);
 
         log::info!(
@@ -40,12 +42,17 @@ impl AudioBridge {
             audio_config.capture_device, audio_config.playback_device,
         );
 
-        let audio_system = AudioSystem::start(audio_config, opus_tx, play_rx)?;
+        let audio_system = AudioSystem::start(audio_config, cap_tx, play_rx)?;
 
-        // Forward recording Opus data as AudioEvent
+        // Forward recording Opus data and local VAD events as AudioEvent
         tokio::spawn(async move {
-            while let Some(data) = opus_rx.recv().await {
-                if tx.send(AudioEvent::AudioData(data)).await.is_err() {
+            while let Some(ev) = cap_rx.recv().await {
+                let mapped = match ev {
+                    AudioCaptureEvent::Audio(data) => AudioEvent::AudioData(data),
+                    AudioCaptureEvent::SpeechStart => AudioEvent::SpeechStart,
+                    AudioCaptureEvent::SpeechEnd => AudioEvent::SpeechEnd,
+                };
+                if tx.send(mapped).await.is_err() {
                     break;
                 }
             }

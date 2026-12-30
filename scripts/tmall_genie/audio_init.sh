@@ -1,8 +1,6 @@
 #!/bin/sh
-# Tmall Genie C1 (MT8516) 内部 codec ADDA 喇叭通路初始化
-# 该机型外置 TFA9895 启动失败（tfa_start err 5），实际外放走 MT8516 内部
-# Audio Amp -> HPOUT -> 外置 tas5751 功放，不经过 TFA 数字功放。
-# 在启动 xiaozhi 客户端前执行（root），可重复执行。
+# Tmall Genie C1 (MT8516) speaker route: DL1 -> 2ND I2S (O00/O01) -> TFA9895
+# Also detach DL1 from internal codec ADDA so capture channel is not saturated.
 CARD="${AUDIO_CARD:-0}"
 VOL="${TAS5751_VOLUME:-75}"
 
@@ -10,24 +8,22 @@ cset() {
     amixer -c "$CARD" cset name="$1" "$2" >/dev/null 2>&1
 }
 
-# 关闭 I2S -> TFA 数字通路，改走内部 ADDA 模拟通路
+# Disconnect internal codec ADDA path (previous route caused capture feedback / buzzing)
+cset 'O03 I05 Switch' 0
+cset 'O04 I06 Switch' 0
+cset 'O05 I05 Switch' 0
+cset 'O06 I06 Switch' 0
+cset 'INT ADDA O03_O04 Switch' 0
 cset 'I2S O03_O04 Switch' 0
-cset 'INT ADDA O03_O04 Switch' 1
-# 内部 Audio Amp 输出到 HPOUT (O03/O04) 和 LINEOUT (O05/O06) 的开关矩阵
-cset 'O03 I05 Switch' 1
-cset 'O04 I06 Switch' 1
-cset 'O05 I05 Switch' 1
-cset 'O06 I06 Switch' 1
-# HPOUT 选择内部 Audio Amp 输出；LINEOUT 不选 Voice Amp
-cset 'HPOUT Mux' AUDIO_AMP
+cset 'HPOUT Mux' OPEN
 cset 'LINEOUT Mux' OPEN
 cset 'Codec_DL_Switch' Off
-# 内部功放增益 (0..7) 与外置功放音量 (0..100)
-cset 'Audio Amp Playback Volume' 4,4
+
+# Route DL1 playback to 2ND I2S pins (O00/O01), which clock TFA9895 and make it cold-start normally
+cset 'O00 I05 Switch' 1
+cset 'O01 I06 Switch' 1
+
+# External speaker volume
 cset 'tas5751 Master Volume' "$VOL"
-cset 'Master Switch' on
-cset 'Master Switch X' on
-cset 'Master Volume' 100
-cset 'Master Volume X' 100
 cset 'tfa Stop' off
 exit 0

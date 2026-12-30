@@ -1,6 +1,7 @@
 mod activation;
 mod audio;
 mod audio_bridge;
+mod buttons;
 mod config;
 mod controller;
 mod gui_bridge;
@@ -160,6 +161,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         wake_detector.run().await;
     });
+
+    // 实体音量键线程（/dev/input/event0）
+    buttons::start();
 
     // 启动音频桥（内置音频系统，无需外部进程）
     let audio_bridge = Arc::new(AudioBridge::start(&config, tx_audio_event)?);

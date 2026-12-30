@@ -7,6 +7,7 @@ use crate::state_machine::SystemState;
 use crate::wakeword::WakeEvent;
 use serde_json;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::process::Command;
 use std::process::Stdio;
@@ -16,6 +17,24 @@ pub struct CoreController {
     state: SystemState,
     current_session_id: Option<String>,
     should_mute_mic: bool,
+    /// True only after a wake event / local speech triggered a listen session.
+    listening_active: bool,
+    /// True from TTS start until TTS stop (server sends sentence_end per sentence).
+    tts_playing: bool,
+    /// Set when a wake-verification attempt was rejected; suppress server TTS.
+    rejected_reply: bool,
+    /// Safety timeout so a missing TTS stop (e.g. after abort) never wedges state.
+    rejected_until: Option<Instant>,
+    /// True while waiting for STT to verify a locally-detected wake utterance.
+    wake_verifying: bool,
+    /// 旧式“本地能量 VAD 触发一轮上传，再由云端 STT 文本校验唤醒词”的门控；
+    /// 仅在 wakeword.enabled=true 且 external_cmd 为空时启用。
+    /// 配置了本地 KWS 进程时完全关闭该路径，确保未命中唤醒词前一个音频包都不上传。
+    wake_gate_enabled: bool,
+    /// Ignore local VAD briefly after TTS stops (speaker tail / echo).
+    vad_cooldown_until: Option<Instant>,
+    /// After a successful wake, allow one follow-up utterance without wake word.
+    followup_until: Option<Instant>,
     config: Config,
     net_tx: mpsc::Sender<NetCommand>,
     audio_bridge: Arc<AudioBridge>,
@@ -35,6 +54,15 @@ impl CoreController {
             state: SystemState::Idle,
             current_session_id: None,
             should_mute_mic: false,
+            listening_active: false,
+            tts_playing: false,
+            rejected_reply: false,
+            rejected_until: None,
+            wake_verifying: false,
+            wake_gate_enabled: config.wakeword.enabled
+                && config.wakeword.external_cmd.trim().is_empty(),
+            vad_cooldown_until: None,
+            followup_until: None,
             config,
             net_tx,
             audio_bridge,
@@ -69,6 +97,12 @@ impl CoreController {
             NetEvent::Disconnected => {
                 log::info!("Network Disconnected (MQTT)");
                 self.should_mute_mic = false;
+                self.listening_active = false;
+                self.tts_playing = false;
+                self.rejected_reply = false;
+                self.rejected_until = None;
+                self.wake_verifying = false;
+                self.followup_until = None;
                 self.state = SystemState::NetworkError;
                 self.broadcast_state();
                 if let Err(e) = self.gui_bridge.send_message(r#"{"state": 4}"#).await {
@@ -78,11 +112,14 @@ impl CoreController {
         }
     }
 
-    /// 处理本地语音唤醒事件：主动向服务端发起一轮聆听
+    /// 处理本地语音唤醒事件（外部 KWS 或按键触发）：直接开启聆听
     pub async fn handle_wake_event(&mut self, _event: WakeEvent) {
-        log::info!("Wake word detected; opening a new listening session");
+        log::info!("Wake event received; opening listening session");
+        self.rejected_reply = false;
+        self.rejected_until = None;
+        self.wake_verifying = false;
         // 如果正在播报 TTS，先打断当前播报，再聆听
-        if self.state == SystemState::Speaking {
+        if self.state == SystemState::Speaking || self.tts_playing {
             let session_id = self.current_session_id.as_deref().unwrap_or("");
             let abort_cmd = format!(
                 r#"{{"session_id":"{}","type":"abort"}}"#,
@@ -92,8 +129,95 @@ impl CoreController {
                 log::error!("Failed to send abort command: {}", e);
             }
             self.should_mute_mic = false;
+            self.tts_playing = false;
             self.state = SystemState::Idle;
             self.broadcast_state();
+        }
+        self.should_mute_mic = false;
+        self.listening_active = true;
+        self.followup_until = None;
+        self.state = SystemState::Listening;
+        self.broadcast_state();
+        if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
+            log::error!("Failed to send to GUI: {}", e);
+        }
+        let mode = self.config.wakeword.listen_mode.clone();
+        self.send_listen_command(&mode).await;
+    }
+
+    fn clear_expired_rejection(&mut self) {
+        if self.rejected_reply {
+            if let Some(t) = self.rejected_until {
+                if Instant::now() >= t {
+                    log::info!("Rejected reply timeout elapsed; returning to Idle");
+                    self.rejected_reply = false;
+                    self.rejected_until = None;
+                    self.should_mute_mic = false;
+                    self.tts_playing = false;
+                    self.listening_active = false;
+                    self.state = SystemState::Idle;
+                    self.broadcast_state();
+                }
+            }
+        }
+    }
+
+    /// 唤醒词校验未通过（或未等到 STT 就直接收到 TTS）：静默丢弃回复并 abort。
+    async fn reject_current_reply(&mut self, reason: &str) {
+        log::info!("Suppressing reply: {}", reason);
+        self.wake_verifying = false;
+        self.listening_active = false;
+        self.tts_playing = false;
+        self.rejected_reply = true;
+        self.rejected_until = Some(Instant::now() + Duration::from_secs(3));
+        self.should_mute_mic = true;
+        self.state = SystemState::Idle;
+        self.broadcast_state();
+        if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
+            log::error!("Failed to send to GUI: {}", e);
+        }
+        let session_id = self.current_session_id.as_deref().unwrap_or("");
+        let abort_cmd = format!(
+            r#"{{"session_id":"{}","type":"abort"}}"#,
+            session_id
+        );
+        if let Err(e) = self.net_tx.send(NetCommand::SendText(abort_cmd)).await {
+            log::error!("Failed to send abort command: {}", e);
+        }
+    }
+
+    /// 本地能量 VAD 检测到说话：如果处于 Idle，就开启一轮“唤醒词校验”聆听。
+    /// 后续由云端 STT 文本判断是否包含唤醒词，不匹配则直接 abort 且不播放回复。
+    async fn handle_local_speech_start(&mut self) {
+        self.clear_expired_rejection();
+        if !self.wake_gate_enabled {
+            return;
+        }
+        if self.listening_active || self.tts_playing || self.should_mute_mic || self.rejected_reply {
+            return;
+        }
+        if self.state == SystemState::Speaking {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(t) = self.vad_cooldown_until {
+            if now < t {
+                return;
+            }
+        }
+        let is_followup = self.followup_until.map(|t| now < t).unwrap_or(false);
+        if is_followup {
+            log::info!("Local speech detected in follow-up window; listening without wake-word check");
+            self.wake_verifying = false;
+        } else {
+            log::info!("Local speech detected; opening listen session for wake-word check");
+            self.wake_verifying = true;
+        }
+        self.listening_active = true;
+        self.state = SystemState::Listening;
+        self.broadcast_state();
+        if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
+            log::error!("Failed to send to GUI: {}", e);
         }
         let mode = self.config.wakeword.listen_mode.clone();
         self.send_listen_command(&mode).await;
@@ -121,12 +245,20 @@ impl CoreController {
         match msg.msg_type.as_str() {
             "hello" => {
                 log::info!("Server Hello received. Starting listen mode...");
-                if self.config.auto_listen {
+                if self.config.auto_listen && !self.wake_gate_enabled {
                     log::info!("Auto listen enabled; opening listening session");
-                    // 使用正确的 session_id 发送 listen 命令
+                    self.listening_active = true;
+                    self.state = SystemState::Listening;
+                    self.broadcast_state();
                     self.send_auto_listen_command().await;
                 } else {
-                    log::info!("Auto listen disabled; waiting for session start");
+                    self.listening_active = false;
+                    self.state = SystemState::Idle;
+                    self.broadcast_state();
+                    if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
+                        log::error!("Failed to send to GUI: {}", e);
+                    }
+                    log::info!("Waiting for local wake word / speech trigger (Idle)");
                 }
             }
             "iot" => {
@@ -177,32 +309,70 @@ impl CoreController {
                 });
             }
             "tts" => {
+                // If this reply belongs to a rejected (non-wake) utterance,
+                // swallow all TTS messages/audio and return to Idle on stop.
+                if self.rejected_reply {
+                    if let Some(st) = &msg.state {
+                        if st == "stop" {
+                            log::info!("Rejected reply finished; returning to Idle");
+                            self.rejected_reply = false;
+                            self.rejected_until = None;
+                            self.should_mute_mic = false;
+                            self.tts_playing = false;
+                            self.listening_active = false;
+                            self.state = SystemState::Idle;
+                            self.broadcast_state();
+                            self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(600));
+                        }
+                    }
+                    return;
+                }
                 if let Some(state) = &msg.state {
                     if state == "start" || state == "sentence_start" {
+                        if self.wake_verifying {
+                            self.reject_current_reply("TTS arrived before wake-word STT confirmation").await;
+                            return;
+                        }
                         self.should_mute_mic = true;
-                        self.state = SystemState::Speaking;
-                        self.broadcast_state();
-                        log::info!("TTS Started (state={}), muting mic for AEC, sending state 6 to GUI", state);
+                        self.tts_playing = true;
+                        self.listening_active = false;
+                        if self.state != SystemState::Speaking {
+                            self.state = SystemState::Speaking;
+                            self.broadcast_state();
+                        }
+                        log::info!("TTS Started (state={}), muting mic until tts stop", state);
                         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 6}"#).await {
                             log::error!("Failed to send state 6 to GUI: {}", e);
                         }
-                    } else if state == "stop" || state == "sentence_end" {
+                    } else if state == "stop" {
                         self.should_mute_mic = false;
+                        self.tts_playing = false;
+                        self.listening_active = false;
                         self.state = SystemState::Idle;
                         self.broadcast_state();
-                        log::info!("TTS Stopped (state={}), unmuting mic, sending state 3 to GUI", state);
+                        log::info!("TTS Stopped (state=stop), returning to Idle");
                         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
                             log::error!("Failed to send state 3 to GUI: {}", e);
                         }
-                        if self.config.auto_listen {
+                        self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(700));
+                        if self.wake_gate_enabled {
+                            self.followup_until = Some(Instant::now() + Duration::from_secs(8));
+                            log::info!("Follow-up window open for 8s (no wake word needed)");
+                        } else if self.config.auto_listen {
+                            self.listening_active = true;
+                            self.state = SystemState::Listening;
+                            self.broadcast_state();
                             self.send_auto_listen_command().await;
                         }
+                    } else if state == "sentence_end" {
+                        // Server sends sentence_end between sentences while
+                        // audio is still being played: keep mic muted until stop.
+                        log::debug!("TTS sentence_end; keeping mic muted until stop");
                     }
                 }
 
                 if let Some(t) = msg.text {
                     log::info!("TTS: {}", t);
-                    // 仅在开启TTS显示开关时才将文本发送给GUI显示
                     if self.config.enable_tts_display {
                         if let Err(e) = self.gui_bridge.send_message(&text).await {
                             log::error!("Failed to send TTS text to GUI: {}", e);
@@ -213,6 +383,20 @@ impl CoreController {
             "stt" => {
                 if let Some(text_content) = msg.text {
                     log::info!("STT Result: {}", text_content);
+                    if self.wake_verifying {
+                        self.listening_active = false;
+                        let matched = is_wake_text(&text_content, &self.config.wakeword.wake_word);
+                        if matched {
+                            log::info!("Wake word confirmed: \"{}\"", text_content);
+                            self.wake_verifying = false;
+                            self.followup_until = Some(Instant::now() + Duration::from_secs(8));
+                        } else {
+                            let reason = format!("wake word not matched in \"{}\"", text_content);
+                            self.reject_current_reply(&reason).await;
+                        }
+                    } else {
+                        self.listening_active = false;
+                    }
                 }
             }
             other => {
@@ -223,6 +407,18 @@ impl CoreController {
 
     // 处理来自服务器的音频数据
     async fn process_server_audio(&mut self, data: Vec<u8>) {
+        if self.wake_verifying {
+            self.reject_current_reply("audio arrived before wake-word STT confirmation").await;
+            return;
+        }
+        if self.rejected_reply {
+            return;
+        }
+        if !self.tts_playing {
+            self.tts_playing = true;
+            self.should_mute_mic = true;
+            self.listening_active = false;
+        }
         if self.state != SystemState::Speaking {
             self.state = SystemState::Speaking;
             self.broadcast_state();
@@ -254,9 +450,17 @@ impl CoreController {
 
     // 处理来自 AudioBridge 的事件
     pub async fn handle_audio_event(&mut self, event: AudioEvent) {
+        self.clear_expired_rejection();
         match event {
+            AudioEvent::SpeechStart => {
+                self.handle_local_speech_start().await;
+            }
+            AudioEvent::SpeechEnd => {
+                log::debug!("Local VAD: speech ended");
+            }
             AudioEvent::AudioData(data) => {
-                if self.should_mute_mic {
+                // Idle 时不向云端上传任何音频，避免云端把静音/环境声当成对话。
+                if !self.listening_active || self.should_mute_mic || self.tts_playing || self.rejected_reply {
                     return;
                 }
                 if self.state != SystemState::Listening {
@@ -281,4 +485,31 @@ impl CoreController {
             log::error!("Failed to send text to NetLink: {}", e);
         }
     }
+}
+
+
+/// 云端 STT 文本是否包含本地唤醒词（兼容常见同音识别结果）。
+fn is_wake_text(text: &str, wake_word: &str) -> bool {
+    let strip = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && !"，。,.！!？?、：:；;".contains(*c))
+            .collect()
+    };
+    let norm = strip(text);
+    if norm.is_empty() {
+        return false;
+    }
+    let configured = strip(wake_word);
+    if !configured.is_empty() && norm.contains(&configured) {
+        return true;
+    }
+    const VARIANTS: [&str; 14] = [
+        "小智", "小志", "小至", "小治", "小知", "小之", "晓智", "晓志", "晓知",
+        "小吃", "小池", "小驰", "小迟", "肖智",
+    ];
+    if VARIANTS.iter().any(|v| norm.contains(v)) {
+        return true;
+    }
+    // 兜底：说了“你好 + 小...”但被 ASR 识别成其它同音字
+    norm.contains("你好") && norm.contains("小")
 }

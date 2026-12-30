@@ -57,6 +57,17 @@ if [ -f "$SCRIPT_DIR/audio_init.sh" ]; then
   chmod 755 "$INSTALL_DIR/audio_init.sh"
 fi
 
+# 本地 KWS 资源（sherpa_kws + model + keywords.txt）：如果仓库根或脚本目录提供了 kws 目录就一并部署
+for kws_src in "$REPO_ROOT/kws" "$SCRIPT_DIR/kws"; do
+  if [ -d "$kws_src" ] && [ -f "$kws_src/sherpa_kws" ]; then
+    mkdir -p "$INSTALL_DIR/kws"
+    cp -a "$kws_src/." "$INSTALL_DIR/kws/"
+    chmod 755 "$INSTALL_DIR/kws/sherpa_kws"
+    echo "已部署本地 KWS 资源: $INSTALL_DIR/kws"
+    break
+  fi
+done
+
 if [ ! -f "$INSTALL_DIR/xiaozhi_config.json" ]; then
   cp -f "$SCRIPT_DIR/xiaozhi_config.json" "$INSTALL_DIR/xiaozhi_config.json"
   echo "已生成配置模板: $INSTALL_DIR/xiaozhi_config.json（请修改 ws_url / ota_url 为你的小智服务端地址）"
@@ -64,9 +75,18 @@ else
   echo "保留已有配置: $INSTALL_DIR/xiaozhi_config.json"
 fi
 
-# 方糖 C1 的外放依赖 MT8516 内部 ADDA 模拟通路，systemd 启动客户端前先配置混音器
+# 方糖 C1 外放走 DL1 → 2ND I2S → TFA9895（见 audio_init.sh），systemd 启动客户端前配置混音器
 if [ -x "$INSTALL_DIR/audio_init.sh" ]; then
   "$INSTALL_DIR/audio_init.sh" || true
+fi
+
+# 采集用 ALSA 插件：genie_tdm(dsnoop 共享 hw:0,1) + genie_cap(主程序) + genie_kws(本地 KWS)
+if [ -f "$SCRIPT_DIR/asoundrc" ]; then
+  if [ -f /home/root/.asoundrc ] && ! cmp -s "$SCRIPT_DIR/asoundrc" /home/root/.asoundrc 2>/dev/null; then
+    cp -f /home/root/.asoundrc "/home/root/.asoundrc.bak-$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+  fi
+  cp -f "$SCRIPT_DIR/asoundrc" /home/root/.asoundrc
+  echo "已写入 /home/root/.asoundrc (genie_tdm dsnoop + genie_cap + genie_kws)"
 fi
 
 echo "== 2. 音频/串口环境自检 =="

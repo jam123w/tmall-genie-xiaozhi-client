@@ -22,7 +22,7 @@ fn default_external_cmd() -> String {
     "./scripts/wakeword_sherpa_kws.sh".to_string()
 }
 fn default_wake_word() -> String {
-    "小智".to_string()
+    "你好，小智".to_string()
 }
 fn default_cooldown_ms() -> u64 {
     1500
@@ -39,7 +39,7 @@ pub struct WakeWordConfig {
     pub enabled: bool,
     /// 唤醒引擎命令（由 `sh -c` 执行），持续往 stdout 输出检测结果
     pub external_cmd: String,
-    /// 唤醒词（命中外部进程输出中的该字符串，或输出 "WAKE" / "DETECTED" 也算命中）
+    /// 唤醒词（命中外部进程输出中的该字符串、`"keyword"` JSON 字段，或输出 "WAKE" / "DETECTED" 也算命中）
     pub wake_word: String,
     /// 两次唤醒之间的最小间隔（毫秒）
     pub cooldown_ms: u64,
@@ -74,6 +74,8 @@ fn is_hit_line(line: &str, wake_word: &str) -> bool {
     trimmed.eq_ignore_ascii_case("wake")
         || trimmed.eq_ignore_ascii_case("detected")
         || trimmed.contains("DETECTED")
+        // sherpa-onnx KWS 命中时输出 JSON：0:{"start_time":..., "keyword": "你好小智", ...}
+        || trimmed.contains("\"keyword\"")
         || (!wake_word.is_empty() && trimmed.contains(wake_word))
 }
 
@@ -91,6 +93,13 @@ impl WakeWordDetector {
     pub async fn run(self) {
         if !self.config.enabled {
             log::info!("语音唤醒未启用（wakeword.enabled=false），等待外部触发 listen");
+            return;
+        }
+        if self.config.external_cmd.trim().is_empty() {
+            log::info!(
+                "本地唤醒门控已启用：wake_word=\"{}\"，无外部 KWS 进程，使用本地能量 VAD + 云端 STT 唤醒词校验",
+                self.config.wake_word
+            );
             return;
         }
         log::info!(

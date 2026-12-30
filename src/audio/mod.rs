@@ -15,3 +15,13 @@ mod speex;
 pub mod stream_decoder;
 
 pub use audio_system::{AudioConfig, AudioSystem};
+
+/// Events emitted by the capture thread.
+/// Keeping Audio and VAD events on the same channel preserves their order
+/// (SpeechStart always arrives before the first Opus packet of that utterance).
+#[derive(Debug, Clone)]
+pub enum AudioCaptureEvent {
+    Audio(Vec<u8>),
+    SpeechStart,
+    SpeechEnd,
+}

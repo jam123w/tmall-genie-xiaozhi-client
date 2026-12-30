@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use anyhow::Result;
 
 use super::echo_ref::EchoReference;
+use super::AudioCaptureEvent;
 use super::play::play_thread;
 use super::record::record_thread;
 
@@ -80,7 +81,7 @@ impl AudioSystem {
     /// * `opus_rx` - Receiver for Opus packets to decode and play
     pub fn start(
         config: AudioConfig,
-        opus_tx: mpsc::Sender<Vec<u8>>,
+        cap_tx: mpsc::Sender<AudioCaptureEvent>,
         opus_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
@@ -103,7 +104,7 @@ impl AudioSystem {
             thread::Builder::new()
                 .name("audio-record".into())
                 .spawn(move || {
-                    if let Err(e) = record_thread(&config, opus_tx, &running, record_ref) {
+                    if let Err(e) = record_thread(&config, cap_tx, &running, record_ref) {
                         log::error!("Recording thread error: {}", e);
                     }
                 })?

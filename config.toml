@@ -8,7 +8,7 @@ name = "小智"
 
 # 音频设备配置
 [audio]
-capture_device = "default"
+capture_device = "genie_cap"
 playback_device = "default"
 # 音频设备兼容性配置
 stream_format = "opus"          # 网络下发流的编码格式 "opus", "mp3", "pcm"
@@ -37,7 +37,7 @@ client_id = "unknown-client"
 enable_tts_display = true
 # Open a listening session automatically after hello and after TTS.
 # false: connect and wait for a local `session start` command.
-auto_listen = true
+auto_listen = false
 
 # Hello消息参数
 [hello_message]
@@ -82,15 +82,15 @@ wpa_cli_bin = "wpa_cli"
 # 方糖原厂固件 /etc/wpa_supplicant.conf 配置的是 ctrl_interface=/tmp/wpa_supplicant，会自动命中
 wpa_ctrl_dir = ""
 
-# 语音唤醒（外部 KWS 进程适配，推荐 sherpa-onnx）
+# 语音唤醒：本地 KWS 进程严格门控，命中“你好，小智”前不上传任何音频
 [wakeword]
-# 是否启用唤醒词监听；启用后建议把 [features] auto_listen 设为 false
-# （否则连上服务器就会自动进入聆听，无需唤醒词）
-enabled = false
-# 唤醒引擎命令（由 sh -c 执行），持续往 stdout 打印触发信息（包含唤醒词 / WAKE / DETECTED 均可）
+# 是否启用语音唤醒；必须同时把 [features] auto_listen 设为 false
+enabled = true
+# 本地 KWS 唤醒引擎命令；非空时启用严格本地唤醒（未命中不上传），运行 scripts/wakeword_sherpa_kws.sh
+# 留空则退化为旧的内置能量 VAD + 云端 STT 校验（会先上传语音，仅作无 KWS 时兜底）
 external_cmd = "./scripts/wakeword_sherpa_kws.sh"
-# 唤醒词（用于匹配外部进程输出，需与 KWS 模型里设置的一致）
-wake_word = "小智"
+# 唤醒词（用于日志/兼容匹配；sherpa KWS 输出中的 "keyword" JSON 字段也会触发）
+wake_word = "你好，小智"
 # 两次唤醒最小间隔（毫秒）
 cooldown_ms = 1500
 # 唤醒后发送给小智服务端的 listen mode：auto 或 manual
