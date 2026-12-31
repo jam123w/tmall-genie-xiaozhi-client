@@ -85,6 +85,7 @@ pub fn play_thread(
                 }
                 if packet.epoch != last_epoch {
                     if last_epoch != u64::MAX {
+                        reference_tap.reset();
                         // 清空 ALSA 里已写入但还没播完的旧缓冲，然后从新音频开始。
                         if let Err(e) = pcm.prepare() {
                             log::warn!("Playback flush prepare failed: {}", e);

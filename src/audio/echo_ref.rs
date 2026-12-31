@@ -14,38 +14,40 @@ use super::speex::Resampler;
 
 #[derive(Clone)]
 pub struct EchoReference {
-    inner: Arc<Mutex<RefBuffer>>,
+    inner: Arc<Mutex<RefState>>,
 }
 
-struct ScheduledChunk {
-    due: Instant,
-    samples: Vec<i16>,
-}
-
-struct RefBuffer {
-    /// 已到出声时刻、等待捕获线程按 16k 节拍取走的参考样本。
+struct RefState {
+    /// 当前播放段从绝对索引 base_index 开始的连续参考样本。
     samples: VecDeque<i16>,
-    /// 已写入 ALSA、但还没真正播出的参考样本（按预计出声时间排序）。
-    pending: VecDeque<ScheduledChunk>,
+    base_index: u64,
+    /// 当前播放段第一个样本预计真正到达扬声器的时刻。
+    start: Option<Instant>,
+    /// 当前播放段已经追加的样本总数（绝对索引上界）。
+    next_index: u64,
+    rate: u32,
     max_len: usize,
 }
 
 impl EchoReference {
     pub fn new(capture_sample_rate: u32) -> Self {
-        // At most ~2 seconds of reference audio.
         let max_len = (capture_sample_rate as usize * 2).max(4800);
         Self {
-            inner: Arc::new(Mutex::new(RefBuffer {
+            inner: Arc::new(Mutex::new(RefState {
                 samples: VecDeque::with_capacity(max_len),
-                pending: VecDeque::new(),
+                base_index: 0,
+                start: None,
+                next_index: 0,
+                rate: capture_sample_rate.max(1),
                 max_len,
             })),
         }
     }
 
-    /// Schedule mono reference samples (already at capture sample rate) to be
-    /// consumed when they are actually expected at the speaker.
-    pub fn schedule_mono(&self, due: Instant, mono: &[i16]) {
+    /// 开始一条新的连续播放时间线，第一个样本在 `due` 时刻到达扬声器。
+    /// 后续同一段连续播放的包一律按样本序号紧接追加，不再逐个包用墙钟/ALSA delay 调度，
+    /// 避免 pcm.delay() 抖动导致参考时间轴出现毫秒级漂移或插零。
+    pub fn start_run(&self, due: Instant, mono: &[i16]) {
         if mono.is_empty() {
             return;
         }
@@ -53,72 +55,82 @@ impl EchoReference {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut samples = mono.to_vec();
-        if samples.len() > buf.max_len {
-            let start = samples.len() - buf.max_len;
-            samples.drain(..start);
-        }
-        buf.pending.push_back(ScheduledChunk { due, samples });
-        // Bound total queued reference (ready + pending) to ~2 seconds.
-        let mut total: usize = buf.samples.len() + buf.pending.iter().map(|c| c.samples.len()).sum::<usize>();
-        let max_len = buf.max_len;
-        while total > max_len {
-            if !buf.samples.is_empty() {
-                let drop_n = (total - max_len).min(buf.samples.len());
-                buf.samples.drain(..drop_n);
-                total -= drop_n;
-            } else if let Some(front) = buf.pending.front_mut() {
-                let drop_n = (total - max_len).min(front.samples.len());
-                front.samples.drain(..drop_n);
-                total -= drop_n;
-                if front.samples.is_empty() {
-                    buf.pending.pop_front();
-                }
-            } else {
-                break;
-            }
-        }
+        buf.samples.clear();
+        buf.base_index = 0;
+        buf.next_index = 0;
+        buf.start = Some(due);
+        append_samples(&mut buf, mono);
     }
 
-    /// Push mono reference samples immediately (legacy/fallback path).
-    pub fn push_mono(&self, mono: &[i16]) {
-        self.schedule_mono(Instant::now(), mono);
-    }
-
-    /// Fill `out` with reference samples whose estimated playback time has
-    /// arrived; pad with silence if the queue is empty.
-    pub fn read(&self, out: &mut [i16]) {
+    /// 向当前连续播放段追加参考样本。
+    pub fn append(&self, mono: &[i16]) {
+        if mono.is_empty() {
+            return;
+        }
         let mut buf = match self.inner.lock() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        if buf.start.is_none() {
+            let now = Instant::now();
+            buf.start = Some(now);
+        }
+        append_samples(&mut buf, mono);
+    }
+
+    /// 丢弃当前参考段（打断/清空播放时调用）。
+    pub fn reset(&self) {
+        if let Ok(mut buf) = self.inner.lock() {
+            buf.samples.clear();
+            buf.base_index = 0;
+            buf.next_index = 0;
+            buf.start = None;
+        }
+    }
+
+    /// 根据墙钟计算当前应当到达扬声器的参考样本，填充 `out`；超出范围补零。
+    pub fn read(&self, out: &mut [i16]) {
+        let buf = match self.inner.lock() {
             Ok(b) => b,
             Err(_) => {
                 out.fill(0);
                 return;
             }
         };
+        let Some(start) = buf.start else {
+            out.fill(0);
+            return;
+        };
+        out.fill(0);
         let now = Instant::now();
-        loop {
-            let ready = match buf.pending.front() {
-                Some(front) if front.due <= now => true,
-                _ => false,
-            };
-            if !ready {
-                break;
+        if now < start {
+            return;
+        }
+        let elapsed_samples =
+            (now.saturating_duration_since(start).as_secs_f64() * buf.rate as f64) as i64;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let abs = elapsed_samples + i as i64;
+            if abs < 0 || abs >= buf.next_index as i64 {
+                continue;
             }
-            let chunk = buf.pending.pop_front().unwrap();
-            let room = buf.max_len.saturating_sub(buf.samples.len());
-            if room > 0 {
-                let keep = chunk.samples.len().min(room);
-                let start = chunk.samples.len() - keep;
-                buf.samples.extend(chunk.samples[start..].iter().copied());
+            let abs_u = abs as u64;
+            if abs_u < buf.base_index {
+                continue;
+            }
+            let off = (abs_u - buf.base_index) as usize;
+            if let Some(&v) = buf.samples.get(off) {
+                *slot = v;
             }
         }
-        let take = out.len().min(buf.samples.len());
-        for slot in out.iter_mut().take(take) {
-            *slot = buf.samples.pop_front().unwrap_or(0);
-        }
-        for slot in out.iter_mut().skip(take) {
-            *slot = 0;
-        }
+    }
+}
+
+fn append_samples(buf: &mut RefState, mono: &[i16]) {
+    buf.samples.extend(mono.iter().copied());
+    buf.next_index += mono.len() as u64;
+    while buf.samples.len() > buf.max_len {
+        buf.samples.pop_front();
+        buf.base_index += 1;
     }
 }
 
@@ -132,6 +144,7 @@ pub struct ReferenceTap {
     playback_rate: u32,
     mono: Vec<i16>,
     resampled: Vec<i16>,
+    run_end: Option<Instant>,
 }
 
 impl ReferenceTap {
@@ -149,7 +162,13 @@ impl ReferenceTap {
             playback_rate: playback_rate.max(1),
             mono: Vec::new(),
             resampled: Vec::new(),
+            run_end: None,
         })
+    }
+
+    pub fn reset(&mut self) {
+        self.echo_ref.reset();
+        self.run_end = None;
     }
 
     /// Downmix interleaved playback PCM to mono, resample to capture rate and
@@ -194,8 +213,26 @@ impl ReferenceTap {
                 let n = produced as usize;
                 if n > 0 {
                     let delay_secs = delay_frames as f64 / self.playback_rate as f64;
-                    let due = Instant::now() + std::time::Duration::from_secs_f64(delay_secs);
-                    self.echo_ref.schedule_mono(due, &self.resampled[..n]);
+                    let now = Instant::now();
+                    let due = now + std::time::Duration::from_secs_f64(delay_secs);
+                    let dur = std::time::Duration::from_secs_f64(n as f64 / self.output_rate as f64);
+                    let same_run = match self.run_end {
+                        Some(end) => {
+                            if now <= end + std::time::Duration::from_millis(80) {
+                                Some(end)
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    if let Some(end) = same_run {
+                        self.echo_ref.append(&self.resampled[..n]);
+                        self.run_end = Some(end + dur);
+                    } else {
+                        self.echo_ref.start_run(due, &self.resampled[..n]);
+                        self.run_end = Some(due + dur);
+                    }
                 }
             }
             Err(e) => log::warn!("Echo reference resample failed: {}", e),
