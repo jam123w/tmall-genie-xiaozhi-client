@@ -112,10 +112,17 @@ fn open_pcm(
     // 2. 动态配置软件参数 (SwParams)
     {
         if let Ok(swp) = pcm.sw_params_current() {
-            // 设置启动阈值：缓冲区数据达到 buffer_size 的一半（或至少一个 period）时才开始传输
-            // 给应用程序足够的 "蓄水" 时间，避免启动瞬间被抽干
-            let start_threshold =
-                (actual_buffer_size / 2).max(actual_period_size) as alsa::pcm::Frames;
+            // 播放：缓冲区数据达到 buffer_size 的一半（或至少一个 period）时才开始传输，
+            // 给应用程序足够的 "蓄水" 时间，避免启动瞬间被抽干。
+            // 采集：必须为 1（与 snd_pcm_set_params 行为一致），让首个 readi 立即启动
+            // 硬件采集；若沿用 buffer/2 的大阈值，hw:0,1 会一直停在 PREPARED，
+            // readi 随后返回 EIO。
+            let start_threshold = match direction {
+                Direction::Playback => {
+                    (actual_buffer_size / 2).max(actual_period_size) as alsa::pcm::Frames
+                }
+                Direction::Capture => 1,
+            };
             let _ = swp.set_start_threshold(start_threshold);
 
             // 设置可用空间下限阈值
