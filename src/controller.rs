@@ -34,6 +34,9 @@ pub struct CoreController {
     rejected_reply: bool,
     /// Safety timeout so a missing TTS stop (e.g. after abort) never wedges state.
     rejected_until: Option<Instant>,
+    /// TTS stop 之后置位：丢弃在 stop 之后才到的尾包 TTS 音频，直到下一轮 tts start/sentence_start。
+    /// 否则 UDP 乱序到达的最后一个音频包会把状态重新拉回 Speaking 并永久静音麦克风。
+    drop_tts_audio_until_start: bool,
     /// True while waiting for STT to verify a locally-detected wake utterance.
     wake_verifying: bool,
     /// 旧式“本地能量 VAD 触发上传再由云端 STT 校验”的门控；接入原厂 wku 后恒为 false，
@@ -80,6 +83,7 @@ impl CoreController {
             tts_playing: false,
             rejected_reply: false,
             rejected_until: None,
+            drop_tts_audio_until_start: false,
             wake_verifying: false,
             // 原厂 wku 是严格本地唤醒：未命中前一个音频包都不上传，旧 VAD 门控完全关闭。
             wake_gate_enabled: false,
@@ -130,6 +134,7 @@ impl CoreController {
                 self.tts_playing = false;
                 self.rejected_reply = false;
                 self.rejected_until = None;
+                self.drop_tts_audio_until_start = false;
                 self.wake_verifying = false;
                 self.followup_until = None;
                 self.followup_arm_at = None;
@@ -256,6 +261,7 @@ impl CoreController {
         self.wake_verifying = false;
         self.rejected_reply = false;
         self.rejected_until = None;
+        self.drop_tts_audio_until_start = false;
         log::info!(
             "Wake ack local prompt {} ms; uploading starts immediately without suppression",
             AudioBridge::wake_ack_duration_ms()
@@ -501,6 +507,7 @@ impl CoreController {
             "hello" => {
                 log::info!("Server Hello received. Starting listen mode...");
                 self.ignore_server_tts = false;
+                self.drop_tts_audio_until_start = false;
                 self.followup_arm_at = None;
                 self.followup_wait_until = None;
                 self.preroll.clear();
@@ -601,6 +608,7 @@ impl CoreController {
                 }
                 if let Some(state) = &msg.state {
                     if state == "start" || state == "sentence_start" {
+                        self.drop_tts_audio_until_start = false;
                         if self.wake_verifying {
                             self.reject_current_reply("TTS arrived before wake-word STT confirmation").await;
                             return;
@@ -623,6 +631,7 @@ impl CoreController {
                             log::error!("Failed to send state 6 to GUI: {}", e);
                         }
                     } else if state == "stop" {
+                        self.drop_tts_audio_until_start = true;
                         self.should_mute_mic = false;
                         self.tts_playing = false;
                         self.listening_active = false;
@@ -672,6 +681,7 @@ impl CoreController {
                     }
                     // 新一轮用户语音已经到达，旧播报的拦截解除，后面的 TTS 属于新回复。
                     self.barge_in_pending = false;
+                    self.drop_tts_audio_until_start = false;
                     self.followup_arm_at = None;
                     self.followup_wait_until = None;
                     self.preroll.clear();
@@ -715,6 +725,10 @@ impl CoreController {
             return;
         }
         if self.rejected_reply {
+            return;
+        }
+        if self.drop_tts_audio_until_start {
+            log::debug!("Dropping late TTS audio after tts stop");
             return;
         }
         if !self.tts_playing {
