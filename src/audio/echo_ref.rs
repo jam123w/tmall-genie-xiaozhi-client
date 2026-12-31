@@ -7,10 +7,35 @@
 //! are consumed when they are actually played back.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use super::speex::Resampler;
+
+/// 播放参考最近一次有明显能量的单调时间戳（毫秒）。
+/// 连续对话 VAD 用它等待播放尾音和 ALSA 缓冲真正排空后再布防。
+static REF_LAST_ACTIVE_MS: AtomicU64 = AtomicU64::new(0);
+static MONO_START: OnceLock<Instant> = OnceLock::new();
+
+fn mono_ms() -> u64 {
+    MONO_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// 采集线程每帧调用：参考信号还有能量时刷新时间戳。
+pub fn mark_ref_level(rms: f32) {
+    if rms > 25.0 {
+        REF_LAST_ACTIVE_MS.store(mono_ms(), Ordering::Relaxed);
+    }
+}
+
+/// 参考信号（实际播放的扬声器信号，不是网络 TTS 停止消息）是否已经安静了 `quiet_ms`。
+pub fn ref_quiet_for_ms(quiet_ms: u64) -> bool {
+    mono_ms().saturating_sub(REF_LAST_ACTIVE_MS.load(Ordering::Relaxed)) >= quiet_ms
+}
 
 #[derive(Clone)]
 pub struct EchoReference {

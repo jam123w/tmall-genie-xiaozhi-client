@@ -651,8 +651,8 @@ impl CoreController {
                             // 播放尾音排空约 200ms 后布防本地 VAD；冷却期间就开始缓存预录，
                             // 避免用户紧接着说的话被吃掉开头。仍不向云端开流直到检出说话。
                             self.preroll.clear();
-                            self.followup_arm_at = Some(Instant::now() + Duration::from_millis(200));
-                            log::info!("Continuous dialog: VAD will be armed in 200ms (preroll buffering starts now)");
+                            self.followup_arm_at = Some(Instant::now() + Duration::from_millis(300));
+                            log::info!("Continuous dialog: waiting for playback reference to drain before arming VAD (preroll starts now)");
                         }
                     } else if state == "sentence_end" {
                         // Server sends sentence_end between sentences while
@@ -856,6 +856,14 @@ impl CoreController {
         }
         if let Some(arm_at) = self.followup_arm_at {
             if now >= arm_at {
+                // 不能只按服务端 tts stop 计时：ALSA 队列、XRUN 恢复和残余回声
+                // 都可能让扬声器实际播放继续 0.5~1 秒。必须等采集线程读到的
+                // 播放参考真正安静下来，否则连续对话 VAD 会被残余回声误触发。
+                if !crate::audio::echo_ref::ref_quiet_for_ms(350) {
+                    self.followup_arm_at = Some(now + Duration::from_millis(100));
+                    self.preroll.clear();
+                    return;
+                }
                 self.followup_arm_at = None;
                 if !self.listening_active
                     && !self.tts_playing
@@ -869,7 +877,7 @@ impl CoreController {
                     self.should_mute_mic = false;
                     self.followup_until = None;
                     self.followup_wait_until = Some(now + FOLLOWUP_WAIT_TIMEOUT);
-                    // 保留冷却期间已经缓存的预录，不在这里清空。
+                    // 保留参考安静后的预录，不在这里清空。
                     self.audio_bridge.set_local_vad(true);
                     log::info!(
                         "Continuous dialog: follow-up VAD armed; waiting for speech (pre-roll={} packets, timeout={}s)",

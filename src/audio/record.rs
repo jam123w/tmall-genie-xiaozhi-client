@@ -509,6 +509,10 @@ pub fn record_thread_wku(
         }
         echo_ref.read(total_out_frames, &mut ref_buf);
         {
+            let ref_e: f64 = ref_buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            super::echo_ref::mark_ref_level((ref_e / OUT_FRAMES as f64).sqrt() as f32);
+        }
+        {
             let src = &raw_buf[..RAW_FRAMES * CAP_CH];
             let uniq = RAW_FRAMES / 2; // 768 个 24k 唯一帧
             for ff in 0..OUT_FRAMES {

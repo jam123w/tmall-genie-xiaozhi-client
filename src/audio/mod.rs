@@ -7,7 +7,7 @@
 mod aec;
 mod alsa_device;
 mod audio_system;
-mod echo_ref;
+pub(crate) mod echo_ref;
 mod echo_supp;
 mod frontend;
 mod opus_codec;
