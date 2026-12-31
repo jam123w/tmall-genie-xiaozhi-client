@@ -1,9 +1,9 @@
 //! 实体按键支持（MT8516 方糖 C1）。
 //!
 //! 实测按键事件来自 `/dev/input/event1`（as9050），共 3 个键：
-//!   - code 111: 音量+
-//!   - code 112: 音量-
-//!   - code 110: 麦克风静音键（隐私静音，不是外放静音）
+//!   - code 110: 音量+
+//!   - code 111: 音量-
+//!   - code 112: 麦克风静音键（隐私静音，不是外放静音）
 //! `/dev/input/event0`（mtk-kpd）保留 115/114/113 兜底。
 
 use std::fs::File;
@@ -16,9 +16,9 @@ const KEY_MUTE_DEFAULT: u16 = 113;
 const KEY_VOLUMEDOWN_DEFAULT: u16 = 114;
 const KEY_VOLUMEUP_DEFAULT: u16 = 115;
 // 原厂 as9050 按键驱动（event1）上报的自定义键值
-const KEY_VOLUMEUP_AS9050: u16 = 111;
-const KEY_VOLUMEDOWN_AS9050: u16 = 112;
-const KEY_MUTE_AS9050: u16 = 110;
+const KEY_VOLUMEUP_AS9050: u16 = 110;
+const KEY_VOLUMEDOWN_AS9050: u16 = 111;
+const KEY_MUTE_AS9050: u16 = 112;
 
 /// 麦克风隐私静音状态（物理静音键切换）。
 static MIC_MUTED: AtomicBool = AtomicBool::new(false);
@@ -38,6 +38,7 @@ fn toggle_mic_mute() {
 }
 
 fn handle_key(code: u16) {
+    log::info!("Button raw code={}", code);
     match code {
         KEY_VOLUMEUP_AS9050 | KEY_VOLUMEUP_DEFAULT => {
             let v = volume::adjust_volume(5);

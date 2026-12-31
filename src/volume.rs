@@ -20,7 +20,8 @@ pub fn try_get_volume() -> Option<i32> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout);
-    let pos = s.find("values=")?;
+    // 注意：能力行里也有 ",values=1,min=..."，必须取最后一处（实际值行 ": values=N"）
+    let pos = s.rfind("values=")?;
     let rest = &s[pos + 7..];
     let digits: String = rest.chars().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<i32>().ok().map(|v| v.clamp(0, 100))
