@@ -3,7 +3,7 @@
 //! Uses std::thread (NOT tokio tasks) for real-time audio I/O to avoid
 //! contention with async network tasks.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc;
@@ -11,9 +11,9 @@ use tokio::sync::mpsc;
 use anyhow::Result;
 
 use super::echo_ref::EchoReference;
-use super::AudioCaptureEvent;
 use super::play::play_thread;
 use super::record::record_thread;
+use super::{AudioCaptureEvent, PlayPacket};
 
 /// Audio system configuration.
 #[derive(Debug, Clone)]
@@ -82,7 +82,8 @@ impl AudioSystem {
     pub fn start(
         config: AudioConfig,
         cap_tx: mpsc::Sender<AudioCaptureEvent>,
-        opus_rx: mpsc::Receiver<Vec<u8>>,
+        opus_rx: mpsc::Receiver<PlayPacket>,
+        play_epoch: Arc<AtomicU64>,
     ) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
         let echo_ref = EchoReference::new(config.sample_rate);
@@ -114,12 +115,15 @@ impl AudioSystem {
             let running = running.clone();
             let config = config.clone();
             let play_ref = echo_ref.clone();
+            let play_epoch = play_epoch.clone();
             thread::Builder::new()
                 .name("audio-play".into())
                 .spawn(move || {
                     // Small delay to let capture device initialize first
                     thread::sleep(std::time::Duration::from_secs(1));
-                    if let Err(e) = play_thread(&config, opus_rx, &running, play_ref) {
+                    if let Err(e) =
+                        play_thread(&config, opus_rx, &running, play_ref, play_epoch)
+                    {
                         log::error!("Playback thread error: {}", e);
                     }
                 })?

@@ -2,14 +2,19 @@ pub mod config;
 pub mod protocol;
 pub mod server;
 pub mod tool;
+pub mod volume_tool;
 
 pub use config::ExternalToolConfig;
 pub use server::McpServer;
 
 use tool::DynamicTool;
+use volume_tool::{GetVolumeTool, SetVolumeTool};
 
 pub fn init_mcp_gateway(configs: Vec<ExternalToolConfig>) -> McpServer {
     let mut server = McpServer::new();
+    // 内置语音音量工具，直接控制 tas5751 外放音量。
+    server.register_tool(Box::new(SetVolumeTool));
+    server.register_tool(Box::new(GetVolumeTool));
     for config in configs {
         let tool_name = config.name.clone();
         let tool = DynamicTool::new(config);

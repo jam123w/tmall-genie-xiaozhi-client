@@ -1,6 +1,7 @@
 use crate::audio_bridge::{AudioBridge, AudioEvent};
 use crate::config::Config;
 use crate::gui_bridge::{GuiBridge, GuiEvent};
+use crate::led;
 use crate::net_link::{NetCommand, NetEvent};
 use crate::protocol::ServerMessage;
 use crate::state_machine::SystemState;
@@ -35,6 +36,11 @@ pub struct CoreController {
     vad_cooldown_until: Option<Instant>,
     /// After a successful wake, allow one follow-up utterance without wake word.
     followup_until: Option<Instant>,
+    /// 唤醒命中后短暂丢弃尾音，避免把“你好小智”本身当成用户问题上传。
+    upload_suppress_until: Option<Instant>,
+    /// 播报中被唤醒打断后置位：丢弃旧回复还在路上的 TTS 消息/音频，
+    /// 直到新一轮用户语音的 STT 结果到达才解除。
+    barge_in_pending: bool,
     config: Config,
     net_tx: mpsc::Sender<NetCommand>,
     audio_bridge: Arc<AudioBridge>,
@@ -49,6 +55,7 @@ impl CoreController {
         audio_bridge: Arc<AudioBridge>,
         gui_bridge: Arc<GuiBridge>,
     ) -> Self {
+        led::off();
         let (state_tx, _) = broadcast::channel(100);
         Self {
             state: SystemState::Idle,
@@ -63,6 +70,8 @@ impl CoreController {
                 && config.wakeword.external_cmd.trim().is_empty(),
             vad_cooldown_until: None,
             followup_until: None,
+            upload_suppress_until: None,
+            barge_in_pending: false,
             config,
             net_tx,
             audio_bridge,
@@ -103,6 +112,9 @@ impl CoreController {
                 self.rejected_until = None;
                 self.wake_verifying = false;
                 self.followup_until = None;
+                self.upload_suppress_until = None;
+                self.barge_in_pending = false;
+                led::off();
                 self.state = SystemState::NetworkError;
                 self.broadcast_state();
                 if let Err(e) = self.gui_bridge.send_message(r#"{"state": 4}"#).await {
@@ -112,14 +124,15 @@ impl CoreController {
         }
     }
 
-    /// 处理本地语音唤醒事件（外部 KWS 或按键触发）：直接开启聆听
+    /// 处理本地语音唤醒事件（外部 KWS 或按键触发）：
+    /// - Idle：开启聆听并播放“我在，你说”应答；
+    /// - 正在播报 TTS：立刻打断当前播报（含清空本地播放缓冲），开启新一轮聆听并应答；
+    /// - 已在聆听 / 等待 STT 时忽略重复命中。
     pub async fn handle_wake_event(&mut self, _event: WakeEvent) {
-        log::info!("Wake event received; opening listening session");
-        self.rejected_reply = false;
-        self.rejected_until = None;
-        self.wake_verifying = false;
-        // 如果正在播报 TTS，先打断当前播报，再聆听
-        if self.state == SystemState::Speaking || self.tts_playing {
+        self.clear_expired_rejection();
+        let was_speaking = self.state == SystemState::Speaking || self.tts_playing;
+        if was_speaking {
+            log::info!("Wake word during TTS playback; interrupting and opening listening session");
             let session_id = self.current_session_id.as_deref().unwrap_or("");
             let abort_cmd = format!(
                 r#"{{"session_id":"{}","type":"abort"}}"#,
@@ -128,19 +141,44 @@ impl CoreController {
             if let Err(e) = self.net_tx.send(NetCommand::SendText(abort_cmd)).await {
                 log::error!("Failed to send abort command: {}", e);
             }
-            self.should_mute_mic = false;
+            self.barge_in_pending = true;
+            self.audio_bridge.flush_playback();
             self.tts_playing = false;
-            self.state = SystemState::Idle;
-            self.broadcast_state();
+            self.should_mute_mic = false;
+        } else if self.state != SystemState::Idle
+            || self.listening_active
+            || self.wake_verifying
+            || self.rejected_reply
+        {
+            log::info!(
+                "Ignoring wake event in state {:?} (listening={}, tts={}, verifying={})",
+                self.state,
+                self.listening_active,
+                self.tts_playing,
+                self.wake_verifying
+            );
+            return;
+        } else {
+            self.barge_in_pending = false;
         }
+        log::info!("Wake event received; opening listening session");
         self.should_mute_mic = false;
         self.listening_active = true;
         self.followup_until = None;
+        self.wake_verifying = false;
+        self.rejected_reply = false;
+        self.rejected_until = None;
+        // 唤醒应答“我在，你说”播放期间屏蔽本机声音，避免把应答本身当成用户说话上传。
+        let ack_ms = AudioBridge::wake_ack_duration_ms() + 120;
+        self.upload_suppress_until = Some(Instant::now() + Duration::from_millis(ack_ms));
         self.state = SystemState::Listening;
+        led::on();
         self.broadcast_state();
         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
             log::error!("Failed to send to GUI: {}", e);
         }
+        // 本地语音应答“我在，你说”，让用户知道已唤醒；不用等云端 TTS。
+        self.audio_bridge.play_wake_ack().await;
         let mode = self.config.wakeword.listen_mode.clone();
         self.send_listen_command(&mode).await;
     }
@@ -155,6 +193,7 @@ impl CoreController {
                     self.should_mute_mic = false;
                     self.tts_playing = false;
                     self.listening_active = false;
+                    led::off();
                     self.state = SystemState::Idle;
                     self.broadcast_state();
                 }
@@ -171,6 +210,7 @@ impl CoreController {
         self.rejected_reply = true;
         self.rejected_until = Some(Instant::now() + Duration::from_secs(3));
         self.should_mute_mic = true;
+        led::off();
         self.state = SystemState::Idle;
         self.broadcast_state();
         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
@@ -183,6 +223,34 @@ impl CoreController {
         );
         if let Err(e) = self.net_tx.send(NetCommand::SendText(abort_cmd)).await {
             log::error!("Failed to send abort command: {}", e);
+        }
+    }
+
+    /// 用户说出明确的关闭词：立即中止本轮回复/播报并回到 Idle，等待下一次唤醒。
+    async fn handle_close_command(&mut self, text: &str) {
+        log::info!("Close command detected: \"{}\"; stopping playback and returning to Idle", text);
+        self.audio_bridge.flush_playback();
+        let session_id = self.current_session_id.as_deref().unwrap_or("");
+        let abort_cmd = format!(r#"{{"session_id":"{}","type":"abort"}}"#, session_id);
+        if let Err(e) = self.net_tx.send(NetCommand::SendText(abort_cmd)).await {
+            log::error!("Failed to send abort command: {}", e);
+        }
+        // 丢弃这条关闭指令触发的云端回复（TTS 文本和音频），直到下一次 STT 解封。
+        self.barge_in_pending = true;
+        self.wake_verifying = false;
+        self.listening_active = false;
+        self.tts_playing = false;
+        self.rejected_reply = false;
+        self.rejected_until = None;
+        self.upload_suppress_until = None;
+        self.followup_until = None;
+        self.should_mute_mic = true;
+        self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(700));
+        led::off();
+        self.state = SystemState::Idle;
+        self.broadcast_state();
+        if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
+            log::error!("Failed to send to GUI: {}", e);
         }
     }
 
@@ -215,6 +283,7 @@ impl CoreController {
         }
         self.listening_active = true;
         self.state = SystemState::Listening;
+        led::on();
         self.broadcast_state();
         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
             log::error!("Failed to send to GUI: {}", e);
@@ -249,10 +318,12 @@ impl CoreController {
                     log::info!("Auto listen enabled; opening listening session");
                     self.listening_active = true;
                     self.state = SystemState::Listening;
+                    led::on();
                     self.broadcast_state();
                     self.send_auto_listen_command().await;
                 } else {
                     self.listening_active = false;
+                    led::off();
                     self.state = SystemState::Idle;
                     self.broadcast_state();
                     if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
@@ -309,6 +380,11 @@ impl CoreController {
                 });
             }
             "tts" => {
+                // 播报被打断后，旧回复可能还有 tts stop / sentence 消息在路上，全部丢弃。
+                if self.barge_in_pending {
+                    log::debug!("Ignoring stale TTS after barge-in: {:?}", msg.state);
+                    return;
+                }
                 // If this reply belongs to a rejected (non-wake) utterance,
                 // swallow all TTS messages/audio and return to Idle on stop.
                 if self.rejected_reply {
@@ -320,6 +396,7 @@ impl CoreController {
                             self.should_mute_mic = false;
                             self.tts_playing = false;
                             self.listening_active = false;
+                            led::off();
                             self.state = SystemState::Idle;
                             self.broadcast_state();
                             self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(600));
@@ -336,6 +413,8 @@ impl CoreController {
                         self.should_mute_mic = true;
                         self.tts_playing = true;
                         self.listening_active = false;
+                        self.upload_suppress_until = None;
+                        led::off();
                         if self.state != SystemState::Speaking {
                             self.state = SystemState::Speaking;
                             self.broadcast_state();
@@ -348,6 +427,8 @@ impl CoreController {
                         self.should_mute_mic = false;
                         self.tts_playing = false;
                         self.listening_active = false;
+                        self.upload_suppress_until = None;
+                        led::off();
                         self.state = SystemState::Idle;
                         self.broadcast_state();
                         log::info!("TTS Stopped (state=stop), returning to Idle");
@@ -361,6 +442,7 @@ impl CoreController {
                         } else if self.config.auto_listen {
                             self.listening_active = true;
                             self.state = SystemState::Listening;
+                            led::on();
                             self.broadcast_state();
                             self.send_auto_listen_command().await;
                         }
@@ -383,6 +465,13 @@ impl CoreController {
             "stt" => {
                 if let Some(text_content) = msg.text {
                     log::info!("STT Result: {}", text_content);
+                    if is_close_command(&text_content) {
+                        self.handle_close_command(&text_content).await;
+                        return;
+                    }
+                    // 新一轮用户语音已经到达，旧播报的拦截解除，后面的 TTS 属于新回复。
+                    self.barge_in_pending = false;
+                    led::off();
                     if self.wake_verifying {
                         self.listening_active = false;
                         let matched = is_wake_text(&text_content, &self.config.wakeword.wake_word);
@@ -396,6 +485,7 @@ impl CoreController {
                         }
                     } else {
                         self.listening_active = false;
+                        self.upload_suppress_until = None;
                     }
                 }
             }
@@ -407,6 +497,10 @@ impl CoreController {
 
     // 处理来自服务器的音频数据
     async fn process_server_audio(&mut self, data: Vec<u8>) {
+        if self.barge_in_pending {
+            log::debug!("Dropping stale TTS audio after barge-in");
+            return;
+        }
         if self.wake_verifying {
             self.reject_current_reply("audio arrived before wake-word STT confirmation").await;
             return;
@@ -420,6 +514,7 @@ impl CoreController {
             self.listening_active = false;
         }
         if self.state != SystemState::Speaking {
+            led::off();
             self.state = SystemState::Speaking;
             self.broadcast_state();
             if let Err(e) = self.gui_bridge.send_message(r#"{"state": 6}"#).await {
@@ -463,8 +558,16 @@ impl CoreController {
                 if !self.listening_active || self.should_mute_mic || self.tts_playing || self.rejected_reply {
                     return;
                 }
+                // 丢弃唤醒词尾音，避免“你好小智”本身被云端 STT 当成用户问题。
+                if let Some(until) = self.upload_suppress_until {
+                    if Instant::now() < until {
+                        return;
+                    }
+                    self.upload_suppress_until = None;
+                }
                 if self.state != SystemState::Listening {
                     self.state = SystemState::Listening;
+                    led::on();
                     self.broadcast_state();
                     if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
                         log::error!("Failed to send to GUI: {}", e);
@@ -512,4 +615,29 @@ fn is_wake_text(text: &str, wake_word: &str) -> bool {
     }
     // 兜底：说了“你好 + 小...”但被 ASR 识别成其它同音字
     norm.contains("你好") && norm.contains("小")
+}
+
+/// 是否为明确的“结束对话/闭嘴”指令。只匹配短句，避免把“闭嘴英语怎么说”
+/// 这类正常提问误判成关闭指令。
+fn is_close_command(text: &str) -> bool {
+    let norm: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"，。,.！!？?、：:；;\"'“”‘’~～".contains(*c))
+        .collect();
+    if norm.is_empty() || norm.chars().count() > 8 {
+        return false;
+    }
+    const EXACT: &[&str] = &[
+        "退下", "退下吧", "退下吧你", "下去吧", "闭嘴", "闭嘴吧", "别说了",
+        "不要说了", "住口", "安静", "安静点", "停止", "停下", "停", "退出",
+        "结束", "结束对话", "再见", "拜拜", "不聊了", "没事了", "不用了",
+    ];
+    if EXACT.contains(&norm.as_str()) {
+        return true;
+    }
+    const PHRASES: &[&str] = &[
+        "退下", "闭嘴", "别说了", "不要说了", "住口", "停止", "停下",
+        "结束对话", "不聊了", "再见", "拜拜",
+    ];
+    PHRASES.iter().any(|p| norm.contains(p))
 }

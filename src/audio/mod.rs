@@ -15,6 +15,15 @@ mod speex;
 pub mod stream_decoder;
 
 pub use audio_system::{AudioConfig, AudioSystem};
+pub use opus_codec::OpusEncoder;
+
+/// Packet sent to the playback thread. `epoch` allows interrupting/flushing
+/// queued TTS audio immediately without waiting for the queue to drain.
+#[derive(Debug, Clone)]
+pub struct PlayPacket {
+    pub epoch: u64,
+    pub data: Vec<u8>,
+}
 
 /// Events emitted by the capture thread.
 /// Keeping Audio and VAD events on the same channel preserves their order

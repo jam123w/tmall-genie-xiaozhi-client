@@ -13,6 +13,8 @@ KWS_KEYWORDS_FILE="${KWS_KEYWORDS_FILE:-$KWS_DIR/keywords.txt}"
 KWS_PROVIDER="${KWS_PROVIDER:-cpu}"
 KWS_THREADS="${KWS_THREADS:-1}"
 KWS_DEVICE="${KWS_DEVICE:-genie_kws}"
+# 默认 0.25 对远场说话偏严格；降到 0.18 提升唤醒灵敏度（本地唤醒后再上传，误唤醒代价较低）
+KWS_THRESHOLD="${KWS_THRESHOLD:-0.18}"
 
 if [ ! -x "$KWS_BIN" ]; then
   echo "wakeword: 找不到 KWS 引擎 $KWS_BIN" >&2
@@ -36,4 +38,5 @@ exec "$KWS_BIN" \
   --model-type=zipformer2 \
   --provider="$KWS_PROVIDER" \
   --num-threads="$KWS_THREADS" \
+  --keywords-threshold="$KWS_THRESHOLD" \
   "$KWS_DEVICE" 2>&1

@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use anyhow::Result;
 
@@ -7,6 +8,7 @@ use super::audio_system::AudioConfig;
 use super::echo_ref::{EchoReference, ReferenceTap};
 use super::opus_codec::OpusDecoder;
 use super::stream_decoder::StreamDecoder;
+use super::PlayPacket;
 
 /// Factory function: create a decoder based on the configured playback format.
 fn create_decoder(
@@ -30,9 +32,10 @@ fn create_decoder(
 
 pub fn play_thread(
     config: &AudioConfig,
-    mut opus_rx: mpsc::Receiver<Vec<u8>>,
+    mut opus_rx: mpsc::Receiver<PlayPacket>,
     running: &AtomicBool,
     echo_ref: EchoReference,
+    play_epoch: Arc<AtomicU64>,
 ) -> Result<()> {
     // 1. Open ALSA playback device with configurable sample rate, channels, and period size
     let period_size_opt = if config.playback_period_size > 0 {
@@ -67,11 +70,31 @@ pub fn play_thread(
         _period_size,
     );
 
+    let mut last_epoch: u64 = u64::MAX;
+
     while running.load(Ordering::Relaxed) {
         // Block until we receive an audio packet (or channel closes)
         match opus_rx.blocking_recv() {
-            Some(audio_data) => {
-                match decoder.decode(&audio_data) {
+            Some(packet) => {
+                let current_epoch = play_epoch.load(Ordering::SeqCst);
+                // 丢弃已经被 flush 掉的旧 TTS 队列包，迅速停止旧播报。
+                if packet.epoch != current_epoch {
+                    continue;
+                }
+                if packet.epoch != last_epoch {
+                    if last_epoch != u64::MAX {
+                        // 清空 ALSA 里已写入但还没播完的旧缓冲，然后从新音频开始。
+                        if let Err(e) = pcm.prepare() {
+                            log::warn!("Playback flush prepare failed: {}", e);
+                        }
+                        log::info!(
+                            "Playback flushed; switching to epoch {}",
+                            current_epoch
+                        );
+                    }
+                    last_epoch = packet.epoch;
+                }
+                match decoder.decode(&packet.data) {
                     Ok(pcm_data) => {
                         if pcm_data.is_empty() {
                             continue;

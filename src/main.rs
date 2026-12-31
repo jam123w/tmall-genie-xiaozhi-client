@@ -5,11 +5,13 @@ mod buttons;
 mod config;
 mod controller;
 mod gui_bridge;
+mod led;
 mod mcp_gateway;
 mod mqtt_transport;
 mod net_link;
 mod protocol;
 mod state_machine;
+mod volume;
 mod wakeword;
 mod wifi_provision;
 
@@ -42,6 +44,9 @@ async fn main() -> anyhow::Result<()> {
             )
         })
         .init();
+
+    // 启动先确保状态灯熄灭，避免沿用原厂程序留下/上次异常退出时的亮灯状态。
+    led::off();
 
     // 加载配置（若不存在则根据编译时默认生成并持久化）
     let mut config = Config::load_or_create()?;
@@ -190,5 +195,7 @@ async fn main() -> anyhow::Result<()> {
             Some(event) = rx_wake_event.recv() => controller.handle_wake_event(event).await,
         }
     }
+    // 退出时关灯，避免服务停止后状态灯常亮。
+    led::off();
     Ok(())
 }

@@ -1,6 +1,12 @@
 use crate::config::Config;
 use tokio::sync::mpsc;
-use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem};
+use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, PlayPacket};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// 唤醒应答语音“我在，你说”（24kHz / 单声道 / s16le PCM，已裁掉开头静音）。
+const WAKE_ACK_PCM: &[u8] = include_bytes!("../assets/wake_ack.pcm");
+const WAKE_ACK_SAMPLE_RATE: u32 = 24000;
 
 pub enum AudioEvent {
     AudioData(Vec<u8>),
@@ -10,7 +16,10 @@ pub enum AudioEvent {
 
 pub struct AudioBridge {
     _audio_system: AudioSystem,
-    play_tx: mpsc::Sender<Vec<u8>>,
+    play_tx: mpsc::Sender<PlayPacket>,
+    play_epoch: Arc<AtomicU64>,
+    opus_sample_rate: u32,
+    opus_bitrate: i32,
 }
 
 impl AudioBridge {
@@ -35,14 +44,20 @@ impl AudioBridge {
         };
 
         let (cap_tx, mut cap_rx) = mpsc::channel::<AudioCaptureEvent>(200);
-        let (play_tx, play_rx) = mpsc::channel::<Vec<u8>>(100);
+        let (play_tx, play_rx) = mpsc::channel::<PlayPacket>(100);
+        let play_epoch = Arc::new(AtomicU64::new(0));
 
         log::info!(
             "AudioBridge: capture_device=\"{}\", playback_device=\"{}\"",
             audio_config.capture_device, audio_config.playback_device,
         );
 
-        let audio_system = AudioSystem::start(audio_config, cap_tx, play_rx)?;
+        let audio_system = AudioSystem::start(
+            audio_config.clone(),
+            cap_tx,
+            play_rx,
+            play_epoch.clone(),
+        )?;
 
         // Forward recording Opus data and local VAD events as AudioEvent
         tokio::spawn(async move {
@@ -61,13 +76,72 @@ impl AudioBridge {
         Ok(Self {
             _audio_system: audio_system,
             play_tx,
+            play_epoch,
+            opus_sample_rate: audio_config.opus_sample_rate,
+            opus_bitrate: audio_config.opus_bitrate,
         })
+    }
+
+    /// 唤醒应答语音的时长（毫秒），用于唤醒后屏蔽本机应答声，避免它被上传成用户说话。
+    pub fn wake_ack_duration_ms() -> u64 {
+        let samples = (WAKE_ACK_PCM.len() / 2) as u64;
+        (samples * 1000 + WAKE_ACK_SAMPLE_RATE as u64 - 1) / WAKE_ACK_SAMPLE_RATE as u64
+    }
+
+    /// 打断当前正在播放的 TTS：递增播放 epoch，播放线程会立刻丢弃旧队列包并清空 ALSA 缓冲。
+    pub fn flush_playback(&self) {
+        let epoch = self.play_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        log::info!("Local playback flushed for barge-in (epoch={})", epoch);
+    }
+
+    /// 播放本地唤醒应答语音“我在，你说”，不依赖云端 TTS，唤醒后立刻能听到反馈。
+    pub async fn play_wake_ack(&self) {
+        let mut encoder = match OpusEncoder::new(
+            WAKE_ACK_SAMPLE_RATE,
+            1,
+            20,
+            self.opus_sample_rate,
+            1,
+            self.opus_bitrate,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                log::warn!("唤醒应答语音编码器初始化失败: {}", e);
+                return;
+            }
+        };
+        let frame_len = encoder.input_frame_samples().max(1);
+        let bytes_per_frame = frame_len * 2;
+        let epoch = self.play_epoch.load(Ordering::SeqCst);
+        for chunk in WAKE_ACK_PCM.chunks(bytes_per_frame) {
+            let mut pcm = vec![0i16; frame_len];
+            for (i, pair) in chunk.chunks_exact(2).enumerate() {
+                pcm[i] = i16::from_le_bytes([pair[0], pair[1]]);
+            }
+            match encoder.encode(&pcm) {
+                Ok(data) if !data.is_empty() => {
+                    let packet = PlayPacket { epoch, data };
+                    if self.play_tx.send(packet).await.is_err() {
+                        log::warn!("播放唤醒应答语音失败: 播放队列已关闭");
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("唤醒应答语音编码失败: {}", e);
+                }
+            }
+        }
     }
 
     /// Send an Opus packet for playback.
     pub async fn send_audio(&self, data: &[u8]) -> anyhow::Result<()> {
+        let packet = PlayPacket {
+            epoch: self.play_epoch.load(Ordering::SeqCst),
+            data: data.to_vec(),
+        };
         self.play_tx
-            .send(data.to_vec())
+            .send(packet)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to send audio for playback: {}", e))
     }
