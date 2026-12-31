@@ -230,9 +230,13 @@ impl CoreController {
         self.wake_verifying = false;
         self.rejected_reply = false;
         self.rejected_until = None;
-        // 原厂 wku 的 SGP 输出已经过参考通道 AEC，唤醒应答“我在，你说”的回声会被抵消；
-        // 不再屏蔽唤醒后的前 1 秒音频，否则用户紧跟唤醒词说的话会被整段丢掉。
-        self.upload_suppress_until = None;
+        // 唤醒应答“我在，你说”是本地播报（约 1.04s），SGP 参考通道 AEC 无法完全抵消，
+        // 若这段时间上传音频，云端会把应答本身识别成用户说话（实测 STT="我在你说。"），
+        // 随后只回复一句“你说吧，我在听呢”就结束监听，真正的问题反而没被采集。
+        // 因此屏蔽应答时长 + 250ms 尾音，应答播放期间不向云端上传。
+        let suppress_ms = AudioBridge::wake_ack_duration_ms() + 250;
+        self.upload_suppress_until = Some(Instant::now() + Duration::from_millis(suppress_ms));
+        log::info!("Wake ack upload suppression: {} ms", suppress_ms);
         self.upload_sent_count = 0;
         self.upload_drop_count = 0;
         self.state = SystemState::Listening;
