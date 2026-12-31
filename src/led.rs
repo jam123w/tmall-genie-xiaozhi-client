@@ -14,8 +14,9 @@ const ALI_PWM_PATH: &str = "/sys/devices/platform/soc/11008000.pwm/ali_pwm";
 /// 唤醒/聆听时的灯色（三通道同值，RGB 顺序不影响观感）。
 const LED_COLOR_ON: [u8; 3] = [180, 180, 180];
 /// 麦克风静音时的指示灯颜色（红）。
-// 实测该 PWM 节点通道顺序为 BGR：写 [255,0,0] 显示蓝色，红色应写 [0,0,255]。
-const LED_COLOR_MUTE: [u8; 3] = [0, 0, 255];
+// 实测该 PWM 节点通道顺序为 B-R-G：
+//   [255,0,0] -> 蓝；[0,0,255] -> 绿；所以红色是 [0,255,0]。
+const LED_COLOR_MUTE: [u8; 3] = [0, 255, 0];
 const LED_COLOR_OFF: [u8; 3] = [0, 0, 0];
 
 static LAST_ON: AtomicBool = AtomicBool::new(false);
