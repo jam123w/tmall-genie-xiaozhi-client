@@ -235,7 +235,8 @@ impl CoreController {
         self.ignore_server_tts = false;
         self.should_mute_mic = false;
         self.listening_active = true;
-        self.followup_until = None;
+        // 初次唤醒同样设置 15 秒本地聆听上限，避免没说话时无限上传等服务器 goodbye。
+        self.followup_until = Some(Instant::now() + Duration::from_secs(15));
         self.followup_start_at = None;
         self.wake_verifying = false;
         self.rejected_reply = false;

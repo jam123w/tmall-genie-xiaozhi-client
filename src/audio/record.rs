@@ -279,6 +279,9 @@ pub fn record_thread_wku(
     let mut feed_errors: u64 = 0;
     let mut diag_tick: u64 = 0;
     let mut last_diag = std::time::Instant::now();
+    let mut acc_mic0 = 0f64;
+    let mut acc_ref = 0f64;
+    let mut acc_n = 0u64;
 
     while running.load(Ordering::Relaxed) {
         match io.readi(&mut read_buf) {
@@ -325,21 +328,21 @@ pub fn record_thread_wku(
                     total_out_frames += OUT_FRAMES as u64;
                     diag_tick += 1;
                     stage.drain(..RAW_FRAMES * CAP_CH);
-                    if diag_tick % 32 == 0 && last_diag.elapsed() >= std::time::Duration::from_secs(2) {
+                    for ff in 0..OUT_FRAMES {
+                        let a = out[ff * CAP_CH] as f64;
+                        let r = out[ff * CAP_CH + 3] as f64;
+                        acc_mic0 += a * a;
+                        acc_ref += r * r;
+                        acc_n += 1;
+                    }
+                    if last_diag.elapsed() >= std::time::Duration::from_secs(2) && acc_n > 0 {
                         last_diag = std::time::Instant::now();
-                        let mut p0 = 0f64;
-                        let mut pr = 0f64;
-                        for ff in 0..OUT_FRAMES {
-                            let a = out[ff * CAP_CH] as f64;
-                            let r = out[ff * CAP_CH + 3] as f64;
-                            p0 += a * a;
-                            pr += r * r;
-                        }
-                        let r0 = (p0 / OUT_FRAMES as f64).sqrt();
-                        let rr = (pr / OUT_FRAMES as f64).sqrt();
-                        if r0 > 80.0 || rr > 80.0 {
-                            log::info!("[wku-feed] mic0_rms={:.0} ref_rms={:.0}", r0, rr);
-                        }
+                        let r0 = (acc_mic0 / acc_n as f64).sqrt();
+                        let rr = (acc_ref / acc_n as f64).sqrt();
+                        log::info!("[wku-feed] mic0_rms={:.0} ref_rms={:.0} out_frames={}", r0, rr, total_out_frames);
+                        acc_mic0 = 0.0;
+                        acc_ref = 0.0;
+                        acc_n = 0;
                     }
                 }
             }

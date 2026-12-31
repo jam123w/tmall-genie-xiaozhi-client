@@ -85,10 +85,36 @@ impl AudioBridge {
                     };
                     let frame_samples = encoder.input_frame_samples().max(1);
                     let mut pending: Vec<i16> = Vec::with_capacity(frame_samples * 3);
+                    // 诊断：把进编码器的 16k SGP PCM 落盘（最多 6MB≈3 分钟），用于排查识别不准。
+                    let mut dump = std::fs::File::create("/tmp/sgp_app.pcm").ok();
+                    let mut dumped: usize = 0;
+                    let mut sgp_msgs: u64 = 0;
+                    let mut sgp_sq: f64 = 0.0;
+                    let mut sgp_n: u64 = 0;
                     while let Ok(bytes) = sgp_rx.recv() {
+                        if let Some(f) = dump.as_mut() {
+                            if dumped + bytes.len() <= 6_000_000 {
+                                use std::io::Write;
+                                let _ = f.write_all(&bytes);
+                                dumped += bytes.len();
+                            } else {
+                                dump = None;
+                            }
+                        }
                         pending.reserve(bytes.len() / 2);
                         for pair in bytes.chunks_exact(2) {
-                            pending.push(i16::from_le_bytes([pair[0], pair[1]]));
+                            let v = i16::from_le_bytes([pair[0], pair[1]]);
+                            let dv = v as f64;
+                            sgp_sq += dv * dv;
+                            sgp_n += 1;
+                            pending.push(v);
+                        }
+                        sgp_msgs += 1;
+                        if sgp_msgs % 32 == 0 && sgp_n > 0 {
+                            let rms = (sgp_sq / sgp_n as f64).sqrt();
+                            log::info!("[sgp] rms={:.0}", rms);
+                            sgp_sq = 0.0;
+                            sgp_n = 0;
                         }
                         while pending.len() >= frame_samples {
                             let frame: Vec<i16> = pending.drain(..frame_samples).collect();
