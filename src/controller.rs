@@ -39,6 +39,8 @@ pub struct CoreController {
     followup_until: Option<Instant>,
     /// 唤醒命中后短暂丢弃尾音，避免把“你好小智”本身当成用户问题上传。
     upload_suppress_until: Option<Instant>,
+    upload_sent_count: u64,
+    upload_drop_count: u64,
     /// 播报中被唤醒打断后置位：丢弃旧回复还在路上的 TTS 消息/音频，
     /// 直到新一轮用户语音的 STT 结果到达才解除。
     barge_in_pending: bool,
@@ -72,6 +74,8 @@ impl CoreController {
             vad_cooldown_until: None,
             followup_until: None,
             upload_suppress_until: None,
+            upload_sent_count: 0,
+            upload_drop_count: 0,
             barge_in_pending: false,
             config,
             net_tx,
@@ -222,9 +226,11 @@ impl CoreController {
         self.wake_verifying = false;
         self.rejected_reply = false;
         self.rejected_until = None;
-        // 唤醒应答“我在，你说”播放期间屏蔽本机声音，避免把应答本身当成用户说话上传。
-        let ack_ms = AudioBridge::wake_ack_duration_ms() + 120;
-        self.upload_suppress_until = Some(Instant::now() + Duration::from_millis(ack_ms));
+        // 原厂 wku 的 SGP 输出已经过参考通道 AEC，唤醒应答“我在，你说”的回声会被抵消；
+        // 不再屏蔽唤醒后的前 1 秒音频，否则用户紧跟唤醒词说的话会被整段丢掉。
+        self.upload_suppress_until = None;
+        self.upload_sent_count = 0;
+        self.upload_drop_count = 0;
         self.state = SystemState::Listening;
         led::on();
         self.broadcast_state();
@@ -638,14 +644,24 @@ impl CoreController {
             AudioEvent::AudioData(data) => {
                 // Idle 时不向云端上传任何音频，避免云端把静音/环境声当成对话。
                 if !self.listening_active || self.should_mute_mic || self.tts_playing || self.rejected_reply {
+                    if self.upload_drop_count % 500 == 0 {
+                        log::info!(
+                            "[upload] drop audio: listening={} mute={} tts={} rejected={}",
+                            self.listening_active, self.should_mute_mic, self.tts_playing, self.rejected_reply
+                        );
+                    }
+                    self.upload_drop_count += 1;
                     return;
                 }
-                // 丢弃唤醒词尾音，避免“你好小智”本身被云端 STT 当成用户问题。
                 if let Some(until) = self.upload_suppress_until {
                     if Instant::now() < until {
                         return;
                     }
                     self.upload_suppress_until = None;
+                }
+                self.upload_sent_count += 1;
+                if self.upload_sent_count == 1 || self.upload_sent_count % 250 == 0 {
+                    log::info!("[upload] sent {} opus packets ({} bytes last)", self.upload_sent_count, data.len());
                 }
                 if self.state != SystemState::Listening {
                     self.state = SystemState::Listening;

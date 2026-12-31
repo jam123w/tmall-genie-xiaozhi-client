@@ -86,7 +86,19 @@ impl OpusEncoder {
         let (_in_consumed, out_produced) =
             self.resampler.process_int(0, &mixed, &mut resampled)?;
 
-        let actual_out_samples = out_produced as usize * self.output_channels as usize;
+        let mut actual_out_samples = out_produced as usize * self.output_channels as usize;
+        let expected_samples = target_frame_size * self.output_channels as usize;
+        // Speex 重采样受滤波器延迟影响，首包/边界包可能略微少几个样本；
+        // Opus 只接受固定帧长（20ms），不足补零、超出截断，避免整包编码失败。
+        if actual_out_samples == 0 {
+            anyhow::bail!("Resampler produced no output samples");
+        }
+        if actual_out_samples < expected_samples {
+            resampled[actual_out_samples..expected_samples].fill(0);
+            actual_out_samples = expected_samples;
+        } else if actual_out_samples > expected_samples {
+            actual_out_samples = expected_samples;
+        }
 
         // Step 3: Opus encode
         let mut opus_buf = vec![0u8; 4000];

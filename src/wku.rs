@@ -147,6 +147,12 @@ extern "C" fn on_wku(data: *const c_char, len: c_int, status: c_int) {
 /// 也是唤醒后上传给云端 ASR 的音频来源。status 1/2/3 分别是唤醒播报、
 /// 回放缓存等，不属于实时用户语音，这里直接忽略。
 extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 5 || n % 2000 == 0 {
+        log::info!("[wku] cb_sgp call={} len={} status={}", n, len, status);
+    }
     if status != 0 || data.is_null() || len <= 0 {
         return;
     }
@@ -154,7 +160,17 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     if let Ok(guard) = channels_cell().lock() {
         if let Some(ch) = guard.as_ref() {
             // 编码线程短暂拥塞时丢弃该块，绝不能阻塞 wku 实时回调线程。
-            let _ = ch.sgp_tx.try_send(bytes.to_vec());
+            match ch.sgp_tx.try_send(bytes.to_vec()) {
+                Ok(_) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    if n <= 5 || n % 2000 == 0 {
+                        log::warn!("[wku] cb_sgp 编码队列已满，丢弃一块 len={}", len);
+                    }
+                }
+                Err(_) => {}
+            }
+        } else {
+            log::warn!("[wku] cb_sgp 无接收通道");
         }
     }
 }
