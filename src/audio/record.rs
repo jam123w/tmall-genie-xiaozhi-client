@@ -450,6 +450,8 @@ pub fn record_thread_wku(
     let mut mic_r = vec![0i16; OUT_FRAMES];
     let mut clean_l = vec![0i16; OUT_FRAMES];
     let mut clean_r = vec![0i16; OUT_FRAMES];
+    let mut aec_raw_l = vec![0i16; OUT_FRAMES];
+    let mut aec_raw_r = vec![0i16; OUT_FRAMES];
 
     // 原厂唤醒引擎本身不做回声消除（libwakeup_sync_api 只是消费 4 通道做波束/唤醒/
     // SGP 降噪），原厂 smart_box 是在应用层用 Speex AEC 把播放参考从麦克风里扣掉。
@@ -511,9 +513,17 @@ pub fn record_thread_wku(
 
     let mut total_out_frames: u64 = 0;
     let mut feed_errors: u64 = 0;
+    // 诊断录音：检测到播放参考后，把“前 1 秒 + 后续 8 秒”的
+    // [mic_l, ref, aec_raw_l, aec_raw_r] 写到 /data/xiaozhi/aec_diag.raw，用于离线分析。
+    let mut diag_ring: std::collections::VecDeque<(i16, i16, i16, i16)> =
+        std::collections::VecDeque::with_capacity(16_512);
+    let mut diag_file: Option<std::fs::File> = None;
+    let mut diag_remaining: usize = 0;
+    let mut diag_done = false;
     let mut last_diag = std::time::Instant::now();
     let mut acc_mic0 = 0f64;
     let mut acc_clean = 0f64;
+    let mut acc_raw = 0f64;
     let mut acc_ref = 0f64;
     let mut acc_ref_peak = 0i32;
     let mut acc_n = 0u64;
@@ -557,19 +567,74 @@ pub fn record_thread_wku(
         // 先做真正的声学回声消除：用调度后的播放参考把两路麦克风里的提示音扣掉。
         if let Some(aec) = aec_l.as_mut() {
             aec.process(&mic_l, &ref_buf, &mut clean_l);
+            aec_raw_l.copy_from_slice(&clean_l);
             if let Some(pp) = pp_l.as_mut() {
                 pp.process(&mut clean_l);
             }
         } else {
             clean_l.copy_from_slice(&mic_l);
+            aec_raw_l.copy_from_slice(&mic_l);
         }
         if let Some(aec) = aec_r.as_mut() {
             aec.process(&mic_r, &ref_buf, &mut clean_r);
+            aec_raw_r.copy_from_slice(&clean_r);
             if let Some(pp) = pp_r.as_mut() {
                 pp.process(&mut clean_r);
             }
         } else {
             clean_r.copy_from_slice(&mic_r);
+            aec_raw_r.copy_from_slice(&mic_r);
+        }
+        // 诊断落盘（仅在首次出现明显播放参考时触发一次）
+        if !diag_done {
+            for ff in 0..OUT_FRAMES {
+                diag_ring.push_back((mic_l[ff], ref_buf[ff], aec_raw_l[ff], aec_raw_r[ff]));
+                if diag_ring.len() > 16_000 {
+                    diag_ring.pop_front();
+                }
+            }
+            if diag_file.is_none() {
+                let ref_energy: f64 = ref_buf.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                if (ref_energy / OUT_FRAMES as f64).sqrt() > 150.0 {
+                    match std::fs::File::create("/data/xiaozhi/aec_diag.raw") {
+                        Ok(mut f) => {
+                            use std::io::Write;
+                            let mut bytes = Vec::with_capacity(diag_ring.len() * 8);
+                            for &(m, r, al, ar) in diag_ring.iter() {
+                                bytes.extend_from_slice(&m.to_le_bytes());
+                                bytes.extend_from_slice(&r.to_le_bytes());
+                                bytes.extend_from_slice(&al.to_le_bytes());
+                                bytes.extend_from_slice(&ar.to_le_bytes());
+                            }
+                            let _ = f.write_all(&bytes);
+                            log::info!("[aec-dump] start /data/xiaozhi/aec_diag.raw pre_roll_frames={}", diag_ring.len());
+                            diag_file = Some(f);
+                            diag_remaining = 16_000 * 8;
+                        }
+                        Err(e) => {
+                            log::warn!("[aec-dump] create failed: {}", e);
+                            diag_done = true;
+                        }
+                    }
+                }
+            } else if let Some(f) = diag_file.as_mut() {
+                use std::io::Write;
+                let mut bytes = Vec::with_capacity(OUT_FRAMES * 8);
+                for ff in 0..OUT_FRAMES {
+                    for &v in &[mic_l[ff], ref_buf[ff], aec_raw_l[ff], aec_raw_r[ff]] {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                let _ = f.write_all(&bytes);
+                if diag_remaining > OUT_FRAMES {
+                    diag_remaining -= OUT_FRAMES;
+                } else {
+                    let _ = f.flush();
+                    log::info!("[aec-dump] done /data/xiaozhi/aec_diag.raw");
+                    diag_file = None;
+                    diag_done = true;
+                }
+            }
         }
         for ff in 0..OUT_FRAMES {
             // 原厂 merge 输出布局是 [mic0, mic1, refL, refR]；这里 ch0/ch1 用 AEC 后的
@@ -597,9 +662,11 @@ pub fn record_thread_wku(
         for ff in 0..OUT_FRAMES {
             let m = mic_l[ff] as f64;
             let a = out[ff * CAP_CH] as f64;
+            let raw = aec_raw_l[ff] as f64;
             let r = ref_buf[ff] as f64;
             acc_mic0 += m * m;
             acc_clean += a * a;
+            acc_raw += raw * raw;
             acc_ref += r * r;
             let rp = (ref_buf[ff] as i32).abs();
             if rp > acc_ref_peak { acc_ref_peak = rp; }
@@ -609,10 +676,12 @@ pub fn record_thread_wku(
             last_diag = std::time::Instant::now();
             let r0 = (acc_mic0 / acc_n as f64).sqrt();
             let ra = (acc_clean / acc_n as f64).sqrt();
+            let raw_rms = (acc_raw / acc_n as f64).sqrt();
             let rr = (acc_ref / acc_n as f64).sqrt();
             log::info!(
-                "[wku-feed] mic0_rms={:.0} aec_rms={:.0} ref_rms={:.0} ref_peak={} out_frames={}",
+                "[wku-feed] mic0_rms={:.0} aec_raw_rms={:.0} aec_rms={:.0} ref_rms={:.0} ref_peak={} out_frames={}",
                 r0,
+                raw_rms,
                 ra,
                 rr,
                 acc_ref_peak,
@@ -629,6 +698,7 @@ pub fn record_thread_wku(
             }
             acc_mic0 = 0.0;
             acc_clean = 0.0;
+            acc_raw = 0.0;
             acc_ref = 0.0;
             acc_ref_peak = 0;
             acc_n = 0;
