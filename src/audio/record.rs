@@ -214,9 +214,129 @@ pub fn record_thread(
 }
 
 
+/// 与已经真机验证过的 wku_probe 完全一致的原厂采样打开方式：
+/// `snd_pcm_open` + `snd_pcm_set_params(S16_LE, RW_INTERLEAVED, 48k, 4ch, resample=1, latency=200ms)`。
+/// 走 `/home/root/.asoundrc` 的 `genie_tdm` dsnoop，避免直接独占 `hw:0,1` 时周期/缓冲不同
+/// 导致 libace 降噪状态异常（应用内 SGP 底噪 250~300 RMS，而探针只有 ~65 RMS）。
+mod wku_alsa {
+    use anyhow::{bail, Result};
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
+
+    const SND_PCM_STREAM_CAPTURE: c_int = 1;
+    const SND_PCM_FORMAT_S16_LE: c_int = 2;
+    const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+
+    unsafe extern "C" {
+        fn snd_pcm_open(
+            pcm: *mut *mut c_void,
+            name: *const c_char,
+            stream: c_int,
+            mode: c_int,
+        ) -> c_int;
+        fn snd_pcm_set_params(
+            pcm: *mut c_void,
+            format: c_int,
+            access: c_int,
+            channels: c_uint,
+            rate: c_uint,
+            soft_resample: c_int,
+            latency: c_uint,
+        ) -> c_int;
+        fn snd_pcm_readi(pcm: *mut c_void, buffer: *mut c_void, size: c_ulong) -> isize;
+        fn snd_pcm_recover(pcm: *mut c_void, err: c_int, silent: c_int) -> c_int;
+        fn snd_pcm_prepare(pcm: *mut c_void) -> c_int;
+        fn snd_pcm_close(pcm: *mut c_void) -> c_int;
+        fn snd_strerror(errnum: c_int) -> *const c_char;
+    }
+
+    fn err_str(rc: c_int) -> String {
+        unsafe {
+            let p = snd_strerror(rc);
+            if p.is_null() {
+                format!("rc={}", rc)
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    pub struct WkuPcmCapture {
+        pcm: *mut c_void,
+        pub device: String,
+    }
+
+    impl WkuPcmCapture {
+        pub fn open(device: &str, rate: u32, channels: u32) -> Result<Self> {
+            let name = CString::new(device)
+                .map_err(|_| anyhow::anyhow!("WKU 采集设备名包含 NUL 字节"))?;
+            let mut pcm: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { snd_pcm_open(&mut pcm, name.as_ptr(), SND_PCM_STREAM_CAPTURE, 0) };
+            if rc < 0 || pcm.is_null() {
+                bail!("snd_pcm_open({}) 失败: {}", device, err_str(rc));
+            }
+            let rc = unsafe {
+                snd_pcm_set_params(
+                    pcm,
+                    SND_PCM_FORMAT_S16_LE,
+                    SND_PCM_ACCESS_RW_INTERLEAVED,
+                    channels as c_uint,
+                    rate as c_uint,
+                    1,
+                    200_000,
+                )
+            };
+            if rc < 0 {
+                unsafe { snd_pcm_close(pcm) };
+                bail!("snd_pcm_set_params({} {}Hz {}ch) 失败: {}", device, rate, channels, err_str(rc));
+            }
+            Ok(Self { pcm, device: device.to_string() })
+        }
+
+        /// 阻塞读取恰好 `frames` 个 48k/4ch 原始帧；出错时按 probe 的方式 recover。
+        pub fn read_exact(&self, buf: &mut [i16], frames: usize, channels: usize) -> Result<()> {
+            let mut got = 0usize;
+            while got < frames {
+                let rc = unsafe {
+                    snd_pcm_readi(
+                        self.pcm,
+                        buf.as_mut_ptr().add(got * channels) as *mut c_void,
+                        (frames - got) as c_ulong,
+                    )
+                };
+                if rc < 0 {
+                    let err = rc as c_int;
+                    log::warn!("WKU ALSA 采集错误: {}，尝试 recover...", err_str(err));
+                    let r = unsafe { snd_pcm_recover(self.pcm, err, 1) };
+                    if r < 0 {
+                        let p = unsafe { snd_pcm_prepare(self.pcm) };
+                        if p < 0 {
+                            bail!("WKU ALSA recover={} prepare={} 失败: {}", r, p, err_str(p));
+                        }
+                    }
+                    continue;
+                }
+                if rc == 0 {
+                    continue;
+                }
+                got += (rc as usize).min(frames - got);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for WkuPcmCapture {
+        fn drop(&mut self) {
+            unsafe {
+                snd_pcm_close(self.pcm);
+            }
+        }
+    }
+}
+
 /// 原厂 wku 本地唤醒/前端采集线程（方糖 C1 MT8516）。
 ///
-/// 直接独占 `hw:0,1` 以 48kHz/4ch/S16_LE 读取 TDM：
+/// 优先走原厂 `.asoundrc` 的 `genie_tdm`（dsnoop hw:0,1），以 48kHz/4ch/S16_LE 读取 TDM：
 ///   - 硬件每个 24k 样本重复两次，ch0/ch2 是两路麦克风，ch1/ch3 为无效数据；
 ///   - 取每对重复样本中的第一个得到 24k 有效帧，再 3:2 线性重采样到 16k；
 ///   - 每 512 帧（32ms）组成 `[mic0, mic1, 0, playback_ref]` 喂给原厂 wku 引擎；
@@ -234,24 +354,36 @@ pub fn record_thread_wku(
     const RAW_FRAMES: usize = 1536; // 48k 32ms -> 24k 768 -> 16k 512
     const OUT_FRAMES: usize = 512;
 
-    // 硬件只接受 2 的幂周期；请求 1024 帧(21.3ms)并按实际周期读，避免 1536 缓冲在
-    // 2048 周期上被拆成不规则的 1536/512 短读导致喂帧抖动。
-    let (pcm, params) = alsa_device::open_capture_with_period(
-        &wake_cfg.wku_capture_device,
-        CAP_RATE,
-        CAP_CH as u32,
-        1024,
-    )?;
-    if params.sample_rate != CAP_RATE || params.channels as usize != CAP_CH {
-        bail!(
-            "WKU 采集要求 {}Hz/{}ch，但设备 {} 协商结果为 {}Hz/{}ch",
-            CAP_RATE,
-            CAP_CH,
-            wake_cfg.wku_capture_device,
-            params.sample_rate,
-            params.channels
-        );
+    // 与探针一致：老配置 hw:0,1 时优先改走 .asoundrc 的 genie_tdm dsnoop，
+    // 打开失败再回退到配置值；其他配置值按用户配置打开。
+    let configured = wake_cfg.wku_capture_device.as_str();
+    let mut candidates: Vec<&str> = Vec::new();
+    if configured == "hw:0,1" {
+        candidates.push("genie_tdm");
+        candidates.push(configured);
+    } else {
+        candidates.push(configured);
     }
+    let mut capture = None;
+    for dev in candidates {
+        match wku_alsa::WkuPcmCapture::open(dev, CAP_RATE, CAP_CH as u32) {
+            Ok(c) => {
+                log::info!(
+                    "WKU 采集设备已打开: {} (configured={}) rate={} ch={} S16_LE latency=200ms",
+                    c.device,
+                    configured,
+                    CAP_RATE,
+                    CAP_CH
+                );
+                capture = Some(c);
+                break;
+            }
+            Err(e) => log::warn!("WKU 采集设备 {} 打开失败: {}", dev, e),
+        }
+    }
+    let Some(capture) = capture else {
+        bail!("无法打开 WKU 采集设备（configured={}）", configured);
+    };
 
     // 先启动原厂 wku 引擎，再进入采集循环
     if let Err(e) = crate::wku::start_engine(wake_cfg) {
@@ -259,17 +391,13 @@ pub fn record_thread_wku(
         return Err(e);
     }
 
-    let io = pcm.io_i16()?;
     let mut raw_buf = vec![0i16; RAW_FRAMES * CAP_CH];
     let mut out = vec![0i16; OUT_FRAMES * CAP_CH];
     let mut ref_buf = vec![0i16; OUT_FRAMES];
 
     log::info!(
-        "WKU 采集已启动: device={} rate={} ch={} period={} 严格每{}帧喂入 -> 24k->16k / 512帧 (ref=playback)",
-        wake_cfg.wku_capture_device,
-        params.sample_rate,
-        params.channels,
-        params.period_size,
+        "WKU 采集已启动: device={} 严格每{}帧喂入 -> 24k->16k / 512帧 (ref=playback)",
+        capture.device,
         RAW_FRAMES
     );
 
@@ -278,29 +406,18 @@ pub fn record_thread_wku(
     let mut last_diag = std::time::Instant::now();
     let mut acc_mic0 = 0f64;
     let mut acc_ref = 0f64;
+    let mut acc_ref_peak = 0i32;
     let mut acc_n = 0u64;
 
     while running.load(Ordering::Relaxed) {
         // 和验证过的 wku_probe 完全一致：阻塞凑满 1536 个 48k 原始帧(32ms)再喂一次，
         // 不再按 1024 周期拆成 21ms/43ms 抖动，否则 libace 的降噪/波束状态会失锁。
-        let mut got = 0usize;
-        let mut read_err = false;
-        while got < RAW_FRAMES && running.load(Ordering::Relaxed) {
-            match io.readi(&mut raw_buf[got * CAP_CH..RAW_FRAMES * CAP_CH]) {
-                Ok(n) if n > 0 => got += n.min(RAW_FRAMES - got),
-                Ok(_) => {}
-                Err(e) => {
-                    log::warn!("WKU ALSA 采集错误: {}，尝试恢复...", e);
-                    if let Err(e2) = pcm.prepare() {
-                        log::error!("WKU ALSA 恢复失败: {}", e2);
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    read_err = true;
-                    break;
-                }
-            }
+        if !running.load(Ordering::Relaxed) {
+            break;
         }
-        if read_err || got < RAW_FRAMES {
+        if let Err(e) = capture.read_exact(&mut raw_buf, RAW_FRAMES, CAP_CH) {
+            log::warn!("WKU 采集读取失败: {:#}，稍后重试", e);
+            std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
         echo_ref.read(&mut ref_buf);
@@ -339,15 +456,24 @@ pub fn record_thread_wku(
             let r = out[ff * CAP_CH + 3] as f64;
             acc_mic0 += a * a;
             acc_ref += r * r;
+            let rp = (out[ff * CAP_CH + 3] as i32).abs();
+            if rp > acc_ref_peak { acc_ref_peak = rp; }
             acc_n += 1;
         }
-        if last_diag.elapsed() >= std::time::Duration::from_secs(2) && acc_n > 0 {
+        if last_diag.elapsed() >= std::time::Duration::from_secs(1) && acc_n > 0 {
             last_diag = std::time::Instant::now();
             let r0 = (acc_mic0 / acc_n as f64).sqrt();
             let rr = (acc_ref / acc_n as f64).sqrt();
-            log::info!("[wku-feed] mic0_rms={:.0} ref_rms={:.0} out_frames={}", r0, rr, total_out_frames);
+            log::info!(
+                "[wku-feed] mic0_rms={:.0} ref_rms={:.0} ref_peak={} out_frames={}",
+                r0,
+                rr,
+                acc_ref_peak,
+                total_out_frames
+            );
             acc_mic0 = 0.0;
             acc_ref = 0.0;
+            acc_ref_peak = 0;
             acc_n = 0;
         }
     }

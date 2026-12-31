@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::wakeword::WakeEvent;
 use tokio::sync::mpsc;
 use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, PlayPacket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// 唤醒应答语音“我在，你说”（24kHz / 单声道 / s16le PCM，已裁掉开头静音）。
@@ -15,10 +15,72 @@ pub enum AudioEvent {
     SpeechEnd,
 }
 
+/// 连续对话用的轻量本地语音活动检测，输入为 SGP 编码线程的 20ms 帧 RMS。
+/// 阈值为自适应底噪倍数加绝对下限：安静底噪 ~65 RMS 时约 500 触发，
+/// 即使当前底噪偏高（250~300 RMS）也不会误触发；用户正常说话 RMS 通常 >1000。
+struct LocalSpeechVad {
+    noise_floor: f32,
+    speaking: bool,
+    above_count: u8,
+    below_count: u8,
+}
+
+impl LocalSpeechVad {
+    fn new() -> Self {
+        Self {
+            noise_floor: 120.0,
+            speaking: false,
+            above_count: 0,
+            below_count: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// 返回 Some(true) 表示语音开始，Some(false) 表示语音结束。
+    fn feed(&mut self, rms: f32) -> Option<bool> {
+        if !self.speaking {
+            if rms < 1000.0 {
+                self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
+                self.noise_floor = self.noise_floor.clamp(30.0, 900.0);
+            }
+            let threshold = (self.noise_floor * 3.0).max(500.0);
+            if rms > threshold {
+                self.above_count = self.above_count.saturating_add(1);
+                if self.above_count >= 3 {
+                    self.speaking = true;
+                    self.above_count = 0;
+                    self.below_count = 0;
+                    return Some(true);
+                }
+            } else {
+                self.above_count = 0;
+            }
+        } else {
+            let threshold = (self.noise_floor * 2.0).max(350.0);
+            if rms < threshold {
+                self.below_count = self.below_count.saturating_add(1);
+                if self.below_count >= 25 {
+                    self.speaking = false;
+                    self.above_count = 0;
+                    self.below_count = 0;
+                    return Some(false);
+                }
+            } else {
+                self.below_count = 0;
+            }
+        }
+        None
+    }
+}
+
 pub struct AudioBridge {
     _audio_system: AudioSystem,
     play_tx: mpsc::Sender<PlayPacket>,
     play_epoch: Arc<AtomicU64>,
+    local_vad_enabled: Arc<AtomicBool>,
     opus_sample_rate: u32,
     opus_bitrate: i32,
 }
@@ -51,6 +113,7 @@ impl AudioBridge {
         let (cap_tx, mut cap_rx) = mpsc::channel::<AudioCaptureEvent>(200);
         let (play_tx, play_rx) = mpsc::channel::<PlayPacket>(100);
         let play_epoch = Arc::new(AtomicU64::new(0));
+        let local_vad_enabled = Arc::new(AtomicBool::new(false));
 
         log::info!(
             "AudioBridge: capture_device=\"{}\", playback_device=\"{}\", wakeword_enabled={}",
@@ -66,6 +129,7 @@ impl AudioBridge {
             let opus_ch = audio_config.opus_channels;
             let opus_bitrate = audio_config.opus_bitrate;
             let frame_ms = audio_config.encode_frame_duration_ms;
+            let vad_enabled = local_vad_enabled.clone();
             let _sgp_handle = std::thread::Builder::new()
                 .name("wku-sgp-opus".into())
                 .spawn(move || {
@@ -85,6 +149,7 @@ impl AudioBridge {
                     };
                     let frame_samples = encoder.input_frame_samples().max(1);
                     let mut pending: Vec<i16> = Vec::with_capacity(frame_samples * 3);
+                    let mut local_vad = LocalSpeechVad::new();
                     // 诊断：把进编码器的 16k SGP PCM 落盘（最多 6MB≈3 分钟），用于排查识别不准。
                     let mut dump = std::fs::File::create("/tmp/sgp_app.pcm").ok();
                     let mut dumped: usize = 0;
@@ -118,6 +183,28 @@ impl AudioBridge {
                         }
                         while pending.len() >= frame_samples {
                             let frame: Vec<i16> = pending.drain(..frame_samples).collect();
+                            let sq: f64 = frame.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                            let frame_rms = (sq / frame.len().max(1) as f64).sqrt() as f32;
+                            if vad_enabled.load(Ordering::Relaxed) {
+                                if let Some(is_start) = local_vad.feed(frame_rms) {
+                                    let ev = if is_start {
+                                        AudioCaptureEvent::SpeechStart
+                                    } else {
+                                        AudioCaptureEvent::SpeechEnd
+                                    };
+                                    if sgp_cap_tx.blocking_send(ev).is_err() {
+                                        log::warn!("WKU SGP 本地 VAD 接收端已关闭");
+                                        return;
+                                    }
+                                    log::info!(
+                                        "[local-vad] {} rms={:.0}",
+                                        if is_start { "SpeechStart" } else { "SpeechEnd" },
+                                        frame_rms
+                                    );
+                                }
+                            } else {
+                                local_vad.reset();
+                            }
                             match encoder.encode(&frame) {
                                 Ok(data) if !data.is_empty() => {
                                     if sgp_cap_tx
@@ -166,12 +253,21 @@ impl AudioBridge {
             _audio_system: audio_system,
             play_tx,
             play_epoch,
+            local_vad_enabled,
             opus_sample_rate: audio_config.opus_sample_rate,
             opus_bitrate: audio_config.opus_bitrate,
         })
     }
 
-    /// 唤醒应答语音的时长（毫秒），用于唤醒后屏蔽本机应答声，避免它被上传成用户说话。
+    /// 开关连续对话用的本地语音活动检测（SGP 编码线程内按 20ms 帧 RMS 判定）。
+    pub fn set_local_vad(&self, enabled: bool) {
+        let prev = self.local_vad_enabled.swap(enabled, Ordering::SeqCst);
+        if prev != enabled {
+            log::info!("Local follow-up VAD {}", if enabled { "enabled" } else { "disabled" });
+        }
+    }
+
+    /// 唤醒应答语音的时长（毫秒），用于日志与诊断。
     pub fn wake_ack_duration_ms() -> u64 {
         let samples = (WAKE_ACK_PCM.len() / 2) as u64;
         (samples * 1000 + WAKE_ACK_SAMPLE_RATE as u64 - 1) / WAKE_ACK_SAMPLE_RATE as u64

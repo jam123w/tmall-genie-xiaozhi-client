@@ -20,7 +20,7 @@ fn default_libace_path() -> String {
     "/data/smartbox/alispeech/libace.so".to_string()
 }
 fn default_capture_device() -> String {
-    "hw:0,1".to_string()
+    "genie_tdm".to_string()
 }
 fn default_listen_mode() -> String {
     "auto".to_string()
@@ -43,7 +43,8 @@ pub struct WakeWordConfig {
     pub wku_res_path: String,
     /// 原厂 libace 路径（传给 wku_new 的 init_json.libace_path）
     pub wku_libace_path: String,
-    /// 直接独占采集设备：hw:0,1（48kHz/4ch/S16_LE，ch0/ch2 为双麦）
+    /// WKU 采集设备：原厂 `.asoundrc` 的 `genie_tdm`（dsnoop hw:0,1，48kHz/4ch/S16_LE）。
+    /// 旧配置的 `hw:0,1` 会自动优先尝试 `genie_tdm`，失败再回退。
     pub wku_capture_device: String,
     /// 传给 wku_start 的词表/阈值 JSON
     pub wku_wake_json: String,

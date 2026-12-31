@@ -71,6 +71,8 @@ pub fn play_thread(
     );
 
     let mut last_epoch: u64 = u64::MAX;
+    let mut ref_packets: u64 = 0;
+    let mut ref_frames: u64 = 0;
 
     while running.load(Ordering::Relaxed) {
         // Block until we receive an audio packet (or channel closes)
@@ -102,10 +104,21 @@ pub fn play_thread(
                         // Feed the decoded playback into the AEC reference ring
                         // before blocking on ALSA writes; the ring drains at the
                         // capture rate and tracks the actual playback timeline.
+                        let total_frames = pcm_data.len() / actual_channels as usize;
                         reference_tap.push_interleaved(&pcm_data, actual_channels);
+                        if total_frames > 0 {
+                            ref_packets += 1;
+                            ref_frames += total_frames as u64;
+                            if ref_packets == 1 || ref_packets % 50 == 0 {
+                                log::info!(
+                                    "[play] ref tap packets={} pcm_frames={}",
+                                    ref_packets,
+                                    ref_frames
+                                );
+                            }
+                        }
                         // Write decoded PCM to ALSA with retry loop to handle
                         // short writes and XRUN recovery without losing frames.
-                        let total_frames = pcm_data.len() / actual_channels as usize;
                         let mut frames_written = 0;
                         let mut retry_count = 0u32;
 
