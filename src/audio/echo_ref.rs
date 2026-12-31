@@ -95,8 +95,12 @@ impl EchoReference {
             }
         };
         let now = Instant::now();
-        while let Some(front) = buf.pending.front() {
-            if front.due > now {
+        loop {
+            let ready = match buf.pending.front() {
+                Some(front) if front.due <= now => true,
+                _ => false,
+            };
+            if !ready {
                 break;
             }
             let chunk = buf.pending.pop_front().unwrap();
