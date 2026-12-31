@@ -8,6 +8,7 @@ mod gui_bridge;
 mod led;
 mod mcp_gateway;
 mod mqtt_transport;
+mod orig_fespl;
 mod net_link;
 mod protocol;
 mod state_machine;
@@ -31,6 +32,13 @@ use crate::mcp_gateway::init_mcp_gateway;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // 原厂前端探测模式：不进入正常语音链路，仅用于验证 libaiengine/core_fespl。
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--probe-orig-fespl") {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+        return orig_fespl::probe_cli(&args[2..]);
+    }
+
     // 初始化日志
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format(|buf, record| {
