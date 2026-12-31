@@ -194,12 +194,16 @@ async fn main() -> anyhow::Result<()> {
 
     log::info!("Xiaozhi Core Started. Entering Event Loop...");
 
+    let mut tick_timer = tokio::time::interval(tokio::time::Duration::from_millis(100));
+    tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
             _ = signal::ctrl_c() => {
                 log::info!("Received Ctrl+C, shutting down...");
                 break;
             }
+            _ = tick_timer.tick() => controller.tick().await,
             Some(event) = rx_net_event.recv() => controller.handle_net_event(event).await,
             Some(event) = rx_audio_event.recv() => controller.handle_audio_event(event).await,
             Some(event) = rx_gui_event.recv() => controller.handle_gui_event(event).await,

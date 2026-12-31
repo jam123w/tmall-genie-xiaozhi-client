@@ -42,7 +42,7 @@ impl OpusEncoder {
         };
 
         let mut encoder =
-            opus::Encoder::new(output_sample_rate, channels, opus::Application::Audio)?;
+            opus::Encoder::new(output_sample_rate, channels, opus::Application::Voip)?;
         encoder.set_bitrate(opus::Bitrate::Bits(bitrate))?;
 
         let resampler =

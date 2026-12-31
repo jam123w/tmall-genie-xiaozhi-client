@@ -234,11 +234,13 @@ pub fn record_thread_wku(
     const RAW_FRAMES: usize = 1536; // 48k 32ms -> 24k 768 -> 16k 512
     const OUT_FRAMES: usize = 512;
 
+    // 硬件只接受 2 的幂周期；请求 1024 帧(21.3ms)并按实际周期读，避免 1536 缓冲在
+    // 2048 周期上被拆成不规则的 1536/512 短读导致喂帧抖动。
     let (pcm, params) = alsa_device::open_capture_with_period(
         &wake_cfg.wku_capture_device,
         CAP_RATE,
         CAP_CH as u32,
-        RAW_FRAMES,
+        1024,
     )?;
     if params.sample_rate != CAP_RATE || params.channels as usize != CAP_CH {
         bail!(
@@ -258,26 +260,30 @@ pub fn record_thread_wku(
     }
 
     let io = pcm.io_i16()?;
-    let mut read_buf = vec![0i16; RAW_FRAMES * CAP_CH];
+    let read_frames = (params.period_size as usize).clamp(256, 4096);
+    let mut read_buf = vec![0i16; read_frames * CAP_CH];
     let mut stage: Vec<i16> = Vec::with_capacity(RAW_FRAMES * CAP_CH * 2);
     let mut out = vec![0i16; OUT_FRAMES * CAP_CH];
     let mut ref_buf = vec![0i16; OUT_FRAMES];
 
     log::info!(
-        "WKU 采集已启动: device={} rate={} ch={} period={} -> 24k->16k / 512帧喂入 (ref=playback)",
+        "WKU 采集已启动: device={} rate={} ch={} period={} read_frames={} -> 24k->16k / 512帧喂入 (ref=playback)",
         wake_cfg.wku_capture_device,
         params.sample_rate,
         params.channels,
-        params.period_size
+        params.period_size,
+        read_frames
     );
 
     let mut total_out_frames: u64 = 0;
     let mut feed_errors: u64 = 0;
+    let mut diag_tick: u64 = 0;
+    let mut last_diag = std::time::Instant::now();
 
     while running.load(Ordering::Relaxed) {
         match io.readi(&mut read_buf) {
             Ok(n) if n > 0 => {
-                let n = n.min(RAW_FRAMES);
+                let n = n.min(read_frames);
                 stage.extend_from_slice(&read_buf[..n * CAP_CH]);
 
                 while stage.len() >= RAW_FRAMES * CAP_CH {
@@ -317,7 +323,24 @@ pub fn record_thread_wku(
                         }
                     }
                     total_out_frames += OUT_FRAMES as u64;
+                    diag_tick += 1;
                     stage.drain(..RAW_FRAMES * CAP_CH);
+                    if diag_tick % 32 == 0 && last_diag.elapsed() >= std::time::Duration::from_secs(2) {
+                        last_diag = std::time::Instant::now();
+                        let mut p0 = 0f64;
+                        let mut pr = 0f64;
+                        for ff in 0..OUT_FRAMES {
+                            let a = out[ff * CAP_CH] as f64;
+                            let r = out[ff * CAP_CH + 3] as f64;
+                            p0 += a * a;
+                            pr += r * r;
+                        }
+                        let r0 = (p0 / OUT_FRAMES as f64).sqrt();
+                        let rr = (pr / OUT_FRAMES as f64).sqrt();
+                        if r0 > 80.0 || rr > 80.0 {
+                            log::info!("[wku-feed] mic0_rms={:.0} ref_rms={:.0}", r0, rr);
+                        }
+                    }
                 }
             }
             Ok(_) => {}

@@ -37,6 +37,10 @@ pub struct CoreController {
     vad_cooldown_until: Option<Instant>,
     /// After a successful wake, allow one follow-up utterance without wake word.
     followup_until: Option<Instant>,
+    /// 播报结束后延迟一小段再自动开启连续对话聆听窗口。
+    followup_start_at: Option<Instant>,
+    /// 连续对话超时回到 Idle 后，忽略服务器随后主动下发的“拜拜”TTS，直到下次本地唤醒。
+    ignore_server_tts: bool,
     /// 唤醒命中后短暂丢弃尾音，避免把“你好小智”本身当成用户问题上传。
     upload_suppress_until: Option<Instant>,
     upload_sent_count: u64,
@@ -73,6 +77,8 @@ impl CoreController {
             wake_gate_enabled: false,
             vad_cooldown_until: None,
             followup_until: None,
+            followup_start_at: None,
+            ignore_server_tts: false,
             upload_suppress_until: None,
             upload_sent_count: 0,
             upload_drop_count: 0,
@@ -117,6 +123,8 @@ impl CoreController {
                 self.rejected_until = None;
                 self.wake_verifying = false;
                 self.followup_until = None;
+                self.followup_start_at = None;
+                self.ignore_server_tts = false;
                 self.upload_suppress_until = None;
                 self.barge_in_pending = false;
                 led::off();
@@ -224,9 +232,11 @@ impl CoreController {
             self.barge_in_pending = false;
         }
         log::info!("Wake event received; opening listening session");
+        self.ignore_server_tts = false;
         self.should_mute_mic = false;
         self.listening_active = true;
         self.followup_until = None;
+        self.followup_start_at = None;
         self.wake_verifying = false;
         self.rejected_reply = false;
         self.rejected_until = None;
@@ -234,7 +244,7 @@ impl CoreController {
         // 若这段时间上传音频，云端会把应答本身识别成用户说话（实测 STT="我在你说。"），
         // 随后只回复一句“你说吧，我在听呢”就结束监听，真正的问题反而没被采集。
         // 因此屏蔽应答时长 + 250ms 尾音，应答播放期间不向云端上传。
-        let suppress_ms = AudioBridge::wake_ack_duration_ms() + 250;
+        let suppress_ms = AudioBridge::wake_ack_duration_ms() + 120;
         self.upload_suppress_until = Some(Instant::now() + Duration::from_millis(suppress_ms));
         log::info!("Wake ack upload suppression: {} ms", suppress_ms);
         self.upload_sent_count = 0;
@@ -336,6 +346,7 @@ impl CoreController {
         self.rejected_until = None;
         self.upload_suppress_until = None;
         self.followup_until = None;
+        self.followup_start_at = None;
         self.should_mute_mic = true;
         self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(700));
         led::off();
@@ -406,6 +417,7 @@ impl CoreController {
         match msg.msg_type.as_str() {
             "hello" => {
                 log::info!("Server Hello received. Starting listen mode...");
+                self.ignore_server_tts = false;
                 if self.config.auto_listen && !self.wake_gate_enabled {
                     log::info!("Auto listen enabled; opening listening session");
                     self.listening_active = true;
@@ -472,6 +484,10 @@ impl CoreController {
                 });
             }
             "tts" => {
+                if self.ignore_server_tts {
+                    log::debug!("Ignoring idle server TTS: {:?}", msg.state);
+                    return;
+                }
                 // 播报被打断后，旧回复可能还有 tts stop / sentence 消息在路上，全部丢弃。
                 if self.barge_in_pending {
                     log::debug!("Ignoring stale TTS after barge-in: {:?}", msg.state);
@@ -520,23 +536,19 @@ impl CoreController {
                         self.tts_playing = false;
                         self.listening_active = false;
                         self.upload_suppress_until = None;
+                        self.followup_until = None;
                         led::off();
                         self.state = SystemState::Idle;
                         self.broadcast_state();
-                        log::info!("TTS Stopped (state=stop), returning to Idle");
+                        log::info!("TTS Stopped (state=stop); scheduling continuous-dialog follow-up listen");
                         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
                             log::error!("Failed to send state 3 to GUI: {}", e);
                         }
                         self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(700));
-                        if self.wake_gate_enabled {
-                            self.followup_until = Some(Instant::now() + Duration::from_secs(8));
-                            log::info!("Follow-up window open for 8s (no wake word needed)");
-                        } else if self.config.auto_listen {
-                            self.listening_active = true;
-                            self.state = SystemState::Listening;
-                            led::on();
-                            self.broadcast_state();
-                            self.send_auto_listen_command().await;
+                        if !self.barge_in_pending && !crate::buttons::is_mic_muted() {
+                            // 等播放缓冲尾音排空 600ms 后再开麦续听，避免把 TTS 尾音当成用户说话。
+                            self.followup_start_at = Some(Instant::now() + Duration::from_millis(600));
+                            log::info!("Continuous dialog: follow-up listen will open in 600ms");
                         }
                     } else if state == "sentence_end" {
                         // Server sends sentence_end between sentences while
@@ -567,6 +579,7 @@ impl CoreController {
                     }
                     // 新一轮用户语音已经到达，旧播报的拦截解除，后面的 TTS 属于新回复。
                     self.barge_in_pending = false;
+                    self.followup_start_at = None;
                     led::off();
                     if self.wake_verifying {
                         self.listening_active = false;
@@ -582,6 +595,7 @@ impl CoreController {
                     } else {
                         self.listening_active = false;
                         self.upload_suppress_until = None;
+                        self.followup_until = None;
                     }
                 }
             }
@@ -593,6 +607,10 @@ impl CoreController {
 
     // 处理来自服务器的音频数据
     async fn process_server_audio(&mut self, data: Vec<u8>) {
+        if self.ignore_server_tts {
+            log::debug!("Dropping idle server TTS audio");
+            return;
+        }
         if self.barge_in_pending {
             log::debug!("Dropping stale TTS audio after barge-in");
             return;
@@ -682,6 +700,68 @@ impl CoreController {
                 }
                 if let Err(e) = self.net_tx.send(NetCommand::SendBinary(data)).await {
                     log::error!("Failed to send audio to NetLink: {}", e);
+                }
+            }
+        }
+    }
+
+    /// 主循环 100ms 周期 tick：处理连续对话的延迟开窗与超时关窗。
+    pub async fn tick(&mut self) {
+        let now = Instant::now();
+        self.clear_expired_rejection();
+        if crate::buttons::is_mic_muted() {
+            if self.listening_active && self.followup_until.is_some() {
+                self.listening_active = false;
+                self.followup_until = None;
+                self.followup_start_at = None;
+                led::off();
+                self.state = SystemState::Idle;
+                self.broadcast_state();
+            }
+            return;
+        }
+        if let Some(start_at) = self.followup_start_at {
+            if now >= start_at {
+                self.followup_start_at = None;
+                if !self.listening_active
+                    && !self.tts_playing
+                    && !self.barge_in_pending
+                    && !self.wake_verifying
+                    && !self.rejected_reply
+                    && self.state == SystemState::Idle
+                {
+                    self.listening_active = true;
+                    self.should_mute_mic = false;
+                    self.upload_suppress_until = None;
+                    self.upload_sent_count = 0;
+                    self.upload_drop_count = 0;
+                    self.state = SystemState::Listening;
+                    self.followup_until = Some(now + Duration::from_secs(12));
+                    led::on();
+                    self.broadcast_state();
+                    if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
+                        log::error!("Failed to send state 5 to GUI: {}", e);
+                    }
+                    log::info!("Continuous dialog: follow-up listening window opened (12s)");
+                    let mode = self.config.wakeword.listen_mode.clone();
+                    self.send_listen_command(&mode).await;
+                }
+            }
+        }
+        if self.listening_active && !self.tts_playing {
+            if let Some(until) = self.followup_until {
+                if now >= until {
+                    self.listening_active = false;
+                    self.followup_until = None;
+                    self.ignore_server_tts = true;
+                    self.should_mute_mic = false;
+                    self.state = SystemState::Idle;
+                    led::off();
+                    self.broadcast_state();
+                    if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
+                        log::error!("Failed to send state 3 to GUI: {}", e);
+                    }
+                    log::info!("Continuous dialog: follow-up window timed out; back to Idle");
                 }
             }
         }
