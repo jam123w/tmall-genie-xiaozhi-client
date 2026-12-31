@@ -164,6 +164,7 @@ pub struct AudioFrontEnd {
     mono: Vec<i16>,
     reference: Vec<i16>,
     echo_out: Vec<i16>,
+    cap_pos: u64,
 }
 
 impl AudioFrontEnd {
@@ -197,6 +198,7 @@ impl AudioFrontEnd {
             mono: vec![0i16; frame_size],
             reference: vec![0i16; frame_size],
             echo_out: vec![0i16; frame_size],
+            cap_pos: 0,
         })
     }
 
@@ -223,7 +225,9 @@ impl AudioFrontEnd {
             self.mono[n..].fill(0);
         }
 
-        self.echo_ref.read(&mut self.reference[..self.frame_size]);
+        self.echo_ref
+            .read(self.cap_pos, &mut self.reference[..self.frame_size]);
+        self.cap_pos = self.cap_pos.wrapping_add(self.frame_size as u64);
         if self.echo.is_some() {
             if let Some(echo) = self.echo.as_mut() {
                 echo.process(&self.mono, &self.reference, &mut self.echo_out);
