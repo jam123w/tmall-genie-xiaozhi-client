@@ -1,12 +1,10 @@
-//! Reference-driven residual echo suppressor used after the linear (Speex) AEC.
+//! Residual echo suppressor after the linear adaptive AEC.
 //!
-//! The MT8516 enclosure has a strong, slightly time-varying and non-linear
-//! loudspeaker→microphone path (measured linear cancellation is only ~7 dB even
-//! with an oracle FIR). This stage performs a short-time spectral subtraction
-//! keyed by the playback reference: when the reference is active, bins whose
-//! microphone magnitude is dominated by the echo estimate are attenuated; when
-//! the reference is silent the gain is 1 and the microphone signal passes
-//! unchanged. It is not an upload gate — audio keeps streaming to the cloud.
+//! Input is the linear residual `mic - echo_est` and the predicted linear echo
+//! `echo_est` itself.  It only subtracts a small fraction of the *predicted
+//! echo spectrum* from the residual, so a real near-end voice (which adds
+//! energy on top of the echo) passes through while the small linear residual
+//! is removed.  It is not a gate: audio always keeps streaming to the cloud.
 
 const N: usize = 512;
 const HOP: usize = 256;
@@ -26,6 +24,8 @@ pub struct SpectralEchoSuppressor {
     ref_re: Vec<f32>,
     ref_im: Vec<f32>,
     gains: Vec<f32>,
+    /// 残余/预测回声的能量比对应的谱减系数；仅在回声占优（无近端人声）时缓慢更新。
+    echo_margin: f32,
 }
 
 impl SpectralEchoSuppressor {
@@ -67,6 +67,7 @@ impl SpectralEchoSuppressor {
             ref_re: vec![0.0; N],
             ref_im: vec![0.0; N],
             gains: vec![0.0; BINS],
+            echo_margin: 0.25,
         }
     }
 
@@ -127,12 +128,10 @@ impl SpectralEchoSuppressor {
         Self::fft(&mut self.mic_re, &mut self.mic_im, false, &self.bitrev, &self.cos_tab, &self.sin_tab);
         Self::fft(&mut self.ref_re, &mut self.ref_im, false, &self.bitrev, &self.cos_tab, &self.sin_tab);
 
-        // 实测设备上 10 倍余量仍会漏出约 200 RMS 的提示音片段，云端能识别成“我现/我在”。
-        // 播放参考激活期间提高到 30 倍余量、-60dB 下限，把残余压到环境底噪附近；
-        // 参考静默时增益仍为 1，用户紧接着说的话不受影响。
-        const ECHO_MARGIN: f32 = 30.0;
-        const HIST_DECAY: f32 = 0.9;
-        const GAIN_FLOOR: f32 = 0.001;
+        // 谱减系数随线性 AEC 的实际残余比自适应；双讲时冻结，避免压掉用户人声。
+        const HIST_DECAY: f32 = 0.75;
+        const GAIN_FLOOR: f32 = 0.02;
+        let echo_margin = self.echo_margin;
         for k in 0..BINS {
             let rr = self.ref_re[k];
             let ri = self.ref_im[k];
@@ -141,7 +140,7 @@ impl SpectralEchoSuppressor {
             let mr = self.mic_re[k];
             let mi = self.mic_im[k];
             let mag = (mr * mr + mi * mi).sqrt();
-            let g = ((mag - ECHO_MARGIN * self.hist[k]) / (mag + 1.0)).clamp(GAIN_FLOOR, 1.0);
+            let g = ((mag - echo_margin * self.hist[k]) / (mag + 1.0)).clamp(GAIN_FLOOR, 1.0);
             self.gains[k] = g;
             self.mic_re[k] = mr * g;
             self.mic_im[k] = mi * g;
@@ -165,8 +164,29 @@ impl SpectralEchoSuppressor {
     }
 
     /// Process one capture frame (length = OUT_FRAMES, multiple of HOP).
+    /// `mic` 是线性 AEC 输出（残余+近端人声），`reference` 是线性 AEC 预测的回声。
     pub fn process(&mut self, mic: &[i16], reference: &[i16], out: &mut [i16]) {
         debug_assert_eq!(mic.len(), out.len());
+        // 根据当前帧残余/回声能量比缓慢校准谱减系数；若残余已经超过回声的 45%，
+        // 说明有近端人声或双讲，保持原有系数，不增强对用户的压制。
+        let mut e_clean = 0.0f64;
+        let mut e_echo = 0.0f64;
+        for i in 0..mic.len().min(reference.len()) {
+            let c = mic[i] as f64;
+            let e = reference[i] as f64;
+            e_clean += c * c;
+            e_echo += e * e;
+        }
+        if e_echo > 1.0e6 {
+            let echo_rms = (e_echo / mic.len() as f64).sqrt();
+            let clean_rms = (e_clean / mic.len() as f64).sqrt();
+            if echo_rms > 100.0 && clean_rms < echo_rms * 0.45 {
+                let ratio = clean_rms / echo_rms;
+                let target = (ratio * 1.3).clamp(0.08, 0.42);
+                self.echo_margin += (target as f32 - self.echo_margin) * 0.08;
+                self.echo_margin = self.echo_margin.clamp(0.08, 0.42);
+            }
+        }
         let mut off = 0usize;
         while off < mic.len() {
             let end = (off + HOP).min(mic.len());

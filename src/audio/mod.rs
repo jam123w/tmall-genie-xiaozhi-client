@@ -4,6 +4,7 @@
 //! Uses ALSA for audio I/O, Opus for encoding/decoding, and SpeexDSP
 //! for noise suppression, AGC, and resampling.
 
+mod aec;
 mod alsa_device;
 mod audio_system;
 mod echo_ref;

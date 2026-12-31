@@ -28,10 +28,23 @@ struct RefState {
     /// 捕获线程侧的时间基准：最近一次 read 结束时的墙钟与累计捕获样本数。
     last_wall: Option<Instant>,
     last_cap_pos: i64,
-    /// 当前播放段样本 0 对应的捕获样本计数（由 start_run 锚定一次）。
-    run_cap_start: Option<i64>,
+    /// 当前播放段样本 0 对应的捕获样本位置（小数）。每包都会用 ALSA delay 校准，
+    /// 并做平滑，避免网络抖动/欠载造成参考时间线与实际播放漂移。
+    run_cap_start: Option<f64>,
     /// 极少数尚未开始捕获就读到播放包的情况：待第一次 read 时换算。
     pending_due: Option<Instant>,
+}
+
+impl RefState {
+    fn cap_pos_at(&self, when: Instant) -> Option<f64> {
+        self.last_wall.map(|lw| {
+            let delta = match when.checked_duration_since(lw) {
+                Some(d) => d.as_secs_f64(),
+                None => -lw.duration_since(when).as_secs_f64(),
+            };
+            self.last_cap_pos as f64 + delta * self.rate as f64
+        })
+    }
 }
 
 impl EchoReference {
@@ -66,13 +79,7 @@ impl EchoReference {
         buf.samples.clear();
         buf.base_index = 0;
         buf.next_index = 0;
-        buf.run_cap_start = buf.last_wall.map(|lw| {
-            let delta = match due.checked_duration_since(lw) {
-                Some(d) => d.as_secs_f64(),
-                None => -lw.duration_since(due).as_secs_f64(),
-            };
-            buf.last_cap_pos + (delta * buf.rate as f64).round() as i64
-        });
+        buf.run_cap_start = buf.cap_pos_at(due);
         if buf.run_cap_start.is_none() {
             buf.pending_due = Some(due);
         } else {
@@ -81,8 +88,10 @@ impl EchoReference {
         append_samples(&mut buf, mono);
     }
 
-    /// 向当前连续播放段追加参考样本。
-    pub fn append(&self, mono: &[i16]) {
+    /// 向当前连续播放段追加参考样本，并用本包的实际到期时刻重新校准整条时间线。
+    /// ALSA 只有 60ms 左右包周期，网络抖动/欠载会让旧的一次性锚点逐渐漂移；
+    /// 每包校准可把参考始终对齐到扬声器真实播放时刻。
+    pub fn append_at(&self, due: Instant, mono: &[i16]) {
         if mono.is_empty() {
             return;
         }
@@ -90,6 +99,19 @@ impl EchoReference {
             Ok(b) => b,
             Err(_) => return,
         };
+        if let Some(current) = buf.run_cap_start {
+            if let Some(cap_due) = buf.cap_pos_at(due) {
+                let stream_offset = buf.next_index as f64;
+                let target = cap_due - stream_offset;
+                let diff = target - current;
+                // 0.25 EMA + ±15ms 限幅：吸收捕获线程唤醒抖动，同时能跟上欠载造成的偏移。
+                let step = (diff * 0.25).clamp(-240.0, 240.0);
+                buf.run_cap_start = Some(current + step);
+            }
+        } else if let Some(cap_due) = buf.cap_pos_at(due) {
+            buf.run_cap_start = Some(cap_due - buf.next_index as f64);
+            buf.pending_due = None;
+        }
         append_samples(&mut buf, mono);
     }
 
@@ -120,24 +142,32 @@ impl EchoReference {
                 Some(d) => d.as_secs_f64(),
                 None => -now.duration_since(due).as_secs_f64(),
             };
-            buf.run_cap_start = Some(cap_pos_start as i64 + (delta * buf.rate as f64).round() as i64);
+            buf.run_cap_start = Some(cap_pos_start as f64 + delta * buf.rate as f64);
         }
         out.fill(0);
         if let Some(run_start) = buf.run_cap_start {
-            let run_start_i = run_start;
+            let last_idx = buf.next_index as f64 - 1.0;
             for (i, slot) in out.iter_mut().enumerate() {
-                let run_idx = cap_pos_start as i64 + i as i64 - run_start_i;
-                if run_idx < 0 || run_idx >= buf.next_index as i64 {
+                let run_idx = cap_pos_start as f64 + i as f64 - run_start;
+                if run_idx < buf.base_index as f64 || run_idx > last_idx {
                     continue;
                 }
-                let run_u = run_idx as u64;
-                if run_u < buf.base_index {
-                    continue;
+                let idx0 = run_idx.floor();
+                let frac = (run_idx - idx0) as f32;
+                let mut v = 0.0f32;
+                let u0 = idx0 as u64;
+                if let Some(&s0) = buf.samples.get((u0 - buf.base_index) as usize) {
+                    if frac > 0.001 {
+                        if let Some(&s1) = buf.samples.get((u0 + 1 - buf.base_index) as usize) {
+                            v = s0 as f32 * (1.0 - frac) + s1 as f32 * frac;
+                        } else {
+                            v = s0 as f32;
+                        }
+                    } else {
+                        v = s0 as f32;
+                    }
                 }
-                let off = (run_u - buf.base_index) as usize;
-                if let Some(&v) = buf.samples.get(off) {
-                    *slot = v;
-                }
+                *slot = v.round().clamp(-32768.0, 32767.0) as i16;
             }
         }
         buf.last_wall = Some(now);
@@ -247,7 +277,7 @@ impl ReferenceTap {
                         None => None,
                     };
                     if let Some(end) = same_run {
-                        self.echo_ref.append(&self.resampled[..n]);
+                        self.echo_ref.append_at(due, &self.resampled[..n]);
                         self.run_end = Some(end + dur);
                     } else {
                         self.echo_ref.start_run(due, &self.resampled[..n]);

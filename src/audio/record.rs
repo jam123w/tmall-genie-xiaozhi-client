@@ -4,11 +4,11 @@ use anyhow::{bail, Result};
 
 use super::alsa_device;
 use super::audio_system::AudioConfig;
+use super::aec::AdaptiveEchoCanceller;
 use super::echo_ref::EchoReference;
 use super::frontend::AudioFrontEnd;
 use super::opus_codec::OpusEncoder;
 use super::echo_supp::SpectralEchoSuppressor;
-use super::speex::{EchoCanceller, Preprocessor};
 use super::AudioCaptureEvent;
 
 /// Lightweight energy VAD used only by the legacy fallback wake gate when
@@ -453,6 +453,8 @@ pub fn record_thread_wku(
     let mut ch3_buf = vec![0i16; OUT_FRAMES];
     let mut clean_l = vec![0i16; OUT_FRAMES];
     let mut clean_r = vec![0i16; OUT_FRAMES];
+    let mut echo_l = vec![0i16; OUT_FRAMES];
+    let mut echo_r = vec![0i16; OUT_FRAMES];
     let mut aec_raw_l = vec![0i16; OUT_FRAMES];
     let mut aec_raw_r = vec![0i16; OUT_FRAMES];
     let mut supp_l = SpectralEchoSuppressor::new();
@@ -460,62 +462,17 @@ pub fn record_thread_wku(
     let mut supp_out_l = vec![0i16; OUT_FRAMES];
     let mut supp_out_r = vec![0i16; OUT_FRAMES];
 
-    // 原厂唤醒引擎本身不做回声消除（libwakeup_sync_api 只是消费 4 通道做波束/唤醒/
-    // SGP 降噪），原厂 smart_box 是在应用层用 Speex AEC 把播放参考从麦克风里扣掉。
-    // 这里照同样做法：每路麦克风各跑一个 16k/512 帧的 Speex AEC（200ms 尾长），
-    // 再用带 residual-echo suppression 的 Speex 预处理把残留提示音压下去，最后才喂
-    // 给 wku。这样唤醒提示音“我在，你说”既不会进 SGP 触发误识别，也不会挡住用户
-    // 紧接着说的“查询天气”。
-    let mut aec_l = match EchoCanceller::new(OUT_FRAMES, 16_000, 200) {
-        Ok(a) => Some(a),
-        Err(e) => {
-            log::warn!("WKU Speex AEC(L) 初始化失败，将不过滤回声: {}", e);
-            None
-        }
-    };
-    let mut aec_r = match EchoCanceller::new(OUT_FRAMES, 16_000, 200) {
-        Ok(a) => Some(a),
-        Err(e) => {
-            log::warn!("WKU Speex AEC(R) 初始化失败，将不过滤回声: {}", e);
-            None
-        }
-    };
-    let mut pp_l = aec_l.as_ref().and_then(|a| {
-        match Preprocessor::new(OUT_FRAMES, 16_000) {
-            Ok(mut p) => {
-                p.set_denoise(true);
-                p.set_noise_suppress(-20);
-                p.set_agc(false);
-                p.set_echo_canceller(a);
-                Some(p)
-            }
-            Err(e) => {
-                log::warn!("WKU Speex 残响抑制(L) 初始化失败: {}", e);
-                None
-            }
-        }
-    });
-    let mut pp_r = aec_r.as_ref().and_then(|a| {
-        match Preprocessor::new(OUT_FRAMES, 16_000) {
-            Ok(mut p) => {
-                p.set_denoise(true);
-                p.set_noise_suppress(-20);
-                p.set_agc(false);
-                p.set_echo_canceller(a);
-                Some(p)
-            }
-            Err(e) => {
-                log::warn!("WKU Speex 残响抑制(R) 初始化失败: {}", e);
-                None
-            }
-        }
-    });
+    // 原厂唤醒引擎本身不做回声消除；这里改用真正的线性自适应 AEC：
+    // 每路麦克风一个 16k/192 抽头 NLMS 滤波器，用经 ALSA delay 校准的播放参考
+    // 预测回声并从麦克风里扣掉，双讲（提示音期间用户插话）时自动冻结滤波，
+    // 保留用户人声；之后仅用一个很轻的残余回声谱抑制收尾。
+    let mut aec_l = AdaptiveEchoCanceller::new_left(Some("/data/xiaozhi/aec_model_l.bin".to_string()));
+    let mut aec_r = AdaptiveEchoCanceller::new_right(Some("/data/xiaozhi/aec_model_r.bin".to_string()));
 
     log::info!(
-        "WKU 采集已启动: device={} 严格每{}帧喂入 -> 24k->16k / 512帧 (Speex AEC={}, ref=playback)",
+        "WKU 采集已启动: device={} 严格每{}帧喂入 -> 24k->16k / 512帧 (Adaptive AEC=2mic/192tap, ref=playback)",
         capture.device,
         RAW_FRAMES,
-        if aec_l.is_some() && aec_r.is_some() { "2mic/200ms" } else { "off" }
     );
 
     let mut total_out_frames: u64 = 0;
@@ -577,31 +534,16 @@ pub fn record_thread_wku(
                 ch3_buf[ff] = (c3a + (c3b - c3a) * frac) as i16;
             }
         }
-        // 先做真正的声学回声消除：用调度后的播放参考把两路麦克风里的提示音扣掉。
-        if let Some(aec) = aec_l.as_mut() {
-            aec.process(&mic_l, &ref_buf, &mut clean_l);
-            aec_raw_l.copy_from_slice(&clean_l);
-            if let Some(pp) = pp_l.as_mut() {
-                pp.process(&mut clean_l);
-            }
-            supp_l.process(&clean_l, &ref_buf, &mut supp_out_l);
-            clean_l.copy_from_slice(&supp_out_l);
-        } else {
-            clean_l.copy_from_slice(&mic_l);
-            aec_raw_l.copy_from_slice(&mic_l);
-        }
-        if let Some(aec) = aec_r.as_mut() {
-            aec.process(&mic_r, &ref_buf, &mut clean_r);
-            aec_raw_r.copy_from_slice(&clean_r);
-            if let Some(pp) = pp_r.as_mut() {
-                pp.process(&mut clean_r);
-            }
-            supp_r.process(&clean_r, &ref_buf, &mut supp_out_r);
-            clean_r.copy_from_slice(&supp_out_r);
-        } else {
-            clean_r.copy_from_slice(&mic_r);
-            aec_raw_r.copy_from_slice(&mic_r);
-        }
+        // 真正的声学回声消除：线性自适应滤波扣掉回声，残余谱抑制只清理残余。
+        aec_l.process(&mic_l, &ref_buf, &mut clean_l, &mut echo_l);
+        aec_raw_l.copy_from_slice(&clean_l);
+        supp_l.process(&clean_l, &echo_l, &mut supp_out_l);
+        clean_l.copy_from_slice(&supp_out_l);
+
+        aec_r.process(&mic_r, &ref_buf, &mut clean_r, &mut echo_r);
+        aec_raw_r.copy_from_slice(&clean_r);
+        supp_r.process(&clean_r, &echo_r, &mut supp_out_r);
+        clean_r.copy_from_slice(&supp_out_r);
         // 诊断落盘（仅在首次出现明显播放参考时触发一次）
         if !diag_done {
             for ff in 0..OUT_FRAMES {
@@ -703,6 +645,16 @@ pub fn record_thread_wku(
                 acc_ref_peak,
                 total_out_frames
             );
+            log::info!(
+                "[aec-nlms] lag={:.1}ms locked={} corr={:.3} wnorm={:.2} erle={:.1}dB",
+                aec_l.lag_ms(),
+                aec_l.lag_locked(),
+                aec_l.last_corr(),
+                aec_l.weight_norm(),
+                aec_l.last_erle_db()
+            );
+            aec_l.save_if_dirty();
+            aec_r.save_if_dirty();
             if rr > 200.0 && r0 > 200.0 && hist_mic.len() >= 16_000 {
                 let (lag, corr, corr0) = estimate_echo_lag(&hist_mic, &hist_ref);
                 log::info!(
