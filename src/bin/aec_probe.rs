@@ -30,7 +30,7 @@ type AecApiNew = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type AecApiIntGetter = unsafe extern "C" fn(*mut c_void) -> i16;
 type AecApiFeedPcm = unsafe extern "C" fn(*mut c_void, *const i16, c_int) -> c_int;
 type AecApiRun = unsafe extern "C" fn(*mut c_void) -> c_int;
-type AecApiPopIfft = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> *const i16;
+type AecApiPopIfft = unsafe extern "C" fn(*mut c_void, *mut i16, c_int);
 type AecApiDelete = unsafe extern "C" fn(*mut c_void);
 
 struct Lib {
@@ -244,6 +244,7 @@ fn main() -> ExitCode {
         let mut run_errors = 0usize;
         let mut chunk_mic = Vec::with_capacity(fsz);
         let mut chunk_clean = Vec::with_capacity(fsz);
+        let mut ch_out = vec![0i16; fsz];
 
         let mut pos = 0usize;
         while pos < diag_frames {
@@ -263,16 +264,16 @@ fn main() -> ExitCode {
                         inp[base + 1] = mic_r;
                     }
                     4 => {
+                        // 原厂通道映射：mic 占前 micNum 路，ref 从最后一路往前排（4 路时 ref 在第 4 路）
                         inp[base] = mic_l;
                         inp[base + 1] = mic_r;
-                        inp[base + 2] = ref_sig;
                         inp[base + 3] = ref_sig;
                     }
                     8 => {
                         inp[base] = mic_l;
                         inp[base + 1] = mic_r;
-                        inp[base + 2] = ref_sig;
-                        inp[base + 3] = ref_sig;
+                        inp[base + 6] = ref_sig;
+                        inp[base + 7] = ref_sig;
                     }
                     _ => unreachable!(),
                 }
@@ -293,21 +294,12 @@ fn main() -> ExitCode {
                 }
             }
             for ch in 0..mnum {
-                let ptr = (lib.pop_ifft)(state, 0, ch as c_int);
-                if ptr.is_null() {
-                    if chunk_no < 5 {
-                        eprintln!("[aec_probe] pop_ifft(ch={ch}) 返回 NULL");
-                    }
-                    out.extend(std::iter::repeat_n(0i16, n));
-                    if ch == 0 {
-                        chunk_clean.extend(std::iter::repeat_n(0i16, n));
-                    }
-                    continue;
-                }
-                let slice = std::slice::from_raw_parts(ptr, fsz);
-                out.extend_from_slice(&slice[..n]);
+                // 原厂接口签名是 aec_api_pop_ifft(state, out_buf, ch)：第二参是输出缓冲指针，不是索引
+                ch_out.fill(0);
+                (lib.pop_ifft)(state, ch_out.as_mut_ptr(), ch as c_int);
+                out.extend_from_slice(&ch_out[..n]);
                 if ch == 0 {
-                    chunk_clean.extend_from_slice(&slice[..n]);
+                    chunk_clean.extend_from_slice(&ch_out[..n]);
                 }
             }
             let m_rms = rms(&chunk_mic);
