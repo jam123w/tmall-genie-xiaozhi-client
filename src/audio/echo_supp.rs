@@ -127,9 +127,12 @@ impl SpectralEchoSuppressor {
         Self::fft(&mut self.mic_re, &mut self.mic_im, false, &self.bitrev, &self.cos_tab, &self.sin_tab);
         Self::fft(&mut self.ref_re, &mut self.ref_im, false, &self.bitrev, &self.cos_tab, &self.sin_tab);
 
-        const ECHO_MARGIN: f32 = 10.0;
+        // 实测设备上 10 倍余量仍会漏出约 200 RMS 的提示音片段，云端能识别成“我现/我在”。
+        // 播放参考激活期间提高到 30 倍余量、-60dB 下限，把残余压到环境底噪附近；
+        // 参考静默时增益仍为 1，用户紧接着说的话不受影响。
+        const ECHO_MARGIN: f32 = 30.0;
         const HIST_DECAY: f32 = 0.9;
-        const GAIN_FLOOR: f32 = 0.01;
+        const GAIN_FLOOR: f32 = 0.001;
         for k in 0..BINS {
             let rr = self.ref_re[k];
             let ri = self.ref_im[k];
