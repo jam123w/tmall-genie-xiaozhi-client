@@ -21,12 +21,17 @@ struct RefState {
     /// 当前播放段从绝对索引 base_index 开始的连续参考样本。
     samples: VecDeque<i16>,
     base_index: u64,
-    /// 当前播放段第一个样本预计真正到达扬声器的时刻。
-    start: Option<Instant>,
     /// 当前播放段已经追加的样本总数（绝对索引上界）。
     next_index: u64,
     rate: u32,
     max_len: usize,
+    /// 捕获线程侧的时间基准：最近一次 read 结束时的墙钟与累计捕获样本数。
+    last_wall: Option<Instant>,
+    last_cap_pos: i64,
+    /// 当前播放段样本 0 对应的捕获样本计数（由 start_run 锚定一次）。
+    run_cap_start: Option<i64>,
+    /// 极少数尚未开始捕获就读到播放包的情况：待第一次 read 时换算。
+    pending_due: Option<Instant>,
 }
 
 impl EchoReference {
@@ -36,17 +41,20 @@ impl EchoReference {
             inner: Arc::new(Mutex::new(RefState {
                 samples: VecDeque::with_capacity(max_len),
                 base_index: 0,
-                start: None,
                 next_index: 0,
                 rate: capture_sample_rate.max(1),
                 max_len,
+                last_wall: None,
+                last_cap_pos: 0,
+                run_cap_start: None,
+                pending_due: None,
             })),
         }
     }
 
-    /// 开始一条新的连续播放时间线，第一个样本在 `due` 时刻到达扬声器。
-    /// 后续同一段连续播放的包一律按样本序号紧接追加，不再逐个包用墙钟/ALSA delay 调度，
-    /// 避免 pcm.delay() 抖动导致参考时间轴出现毫秒级漂移或插零。
+    /// 开始一条新的连续播放时间线：`due` 是样本 0 预计到达扬声器的墙钟时刻。
+    /// 这里把 `due` 一次性换算到捕获样本计数轴上；之后捕获线程严格按自己的样本节拍
+    /// 读取参考，完全不受捕获线程唤醒抖动影响，播放线程也按样本序号无缝追加。
     pub fn start_run(&self, due: Instant, mono: &[i16]) {
         if mono.is_empty() {
             return;
@@ -58,7 +66,18 @@ impl EchoReference {
         buf.samples.clear();
         buf.base_index = 0;
         buf.next_index = 0;
-        buf.start = Some(due);
+        buf.run_cap_start = buf.last_wall.map(|lw| {
+            let delta = match due.checked_duration_since(lw) {
+                Some(d) => d.as_secs_f64(),
+                None => -lw.duration_since(due).as_secs_f64(),
+            };
+            buf.last_cap_pos + (delta * buf.rate as f64).round() as i64
+        });
+        if buf.run_cap_start.is_none() {
+            buf.pending_due = Some(due);
+        } else {
+            buf.pending_due = None;
+        }
         append_samples(&mut buf, mono);
     }
 
@@ -71,10 +90,6 @@ impl EchoReference {
             Ok(b) => b,
             Err(_) => return,
         };
-        if buf.start.is_none() {
-            let now = Instant::now();
-            buf.start = Some(now);
-        }
         append_samples(&mut buf, mono);
     }
 
@@ -84,44 +99,49 @@ impl EchoReference {
             buf.samples.clear();
             buf.base_index = 0;
             buf.next_index = 0;
-            buf.start = None;
+            buf.run_cap_start = None;
+            buf.pending_due = None;
         }
     }
 
-    /// 根据墙钟计算当前应当到达扬声器的参考样本，填充 `out`；超出范围补零。
-    pub fn read(&self, out: &mut [i16]) {
-        let buf = match self.inner.lock() {
+    /// 捕获线程每读满一个周期调用一次，`cap_pos_start` 是本周期的起始捕获样本序号。
+    /// 返回的 512 个样本严格按捕获节拍从连续参考流中取出，不依赖墙钟。
+    pub fn read(&self, cap_pos_start: u64, out: &mut [i16]) {
+        let mut buf = match self.inner.lock() {
             Ok(b) => b,
             Err(_) => {
                 out.fill(0);
                 return;
             }
         };
-        let Some(start) = buf.start else {
-            out.fill(0);
-            return;
-        };
-        out.fill(0);
         let now = Instant::now();
-        if now < start {
-            return;
+        if let Some(due) = buf.pending_due.take() {
+            let delta = match due.checked_duration_since(now) {
+                Some(d) => d.as_secs_f64(),
+                None => -now.duration_since(due).as_secs_f64(),
+            };
+            buf.run_cap_start = Some(cap_pos_start as i64 + (delta * buf.rate as f64).round() as i64);
         }
-        let elapsed_samples =
-            (now.saturating_duration_since(start).as_secs_f64() * buf.rate as f64) as i64;
-        for (i, slot) in out.iter_mut().enumerate() {
-            let abs = elapsed_samples + i as i64;
-            if abs < 0 || abs >= buf.next_index as i64 {
-                continue;
-            }
-            let abs_u = abs as u64;
-            if abs_u < buf.base_index {
-                continue;
-            }
-            let off = (abs_u - buf.base_index) as usize;
-            if let Some(&v) = buf.samples.get(off) {
-                *slot = v;
+        out.fill(0);
+        if let Some(run_start) = buf.run_cap_start {
+            let run_start_i = run_start;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let run_idx = cap_pos_start as i64 + i as i64 - run_start_i;
+                if run_idx < 0 || run_idx >= buf.next_index as i64 {
+                    continue;
+                }
+                let run_u = run_idx as u64;
+                if run_u < buf.base_index {
+                    continue;
+                }
+                let off = (run_u - buf.base_index) as usize;
+                if let Some(&v) = buf.samples.get(off) {
+                    *slot = v;
+                }
             }
         }
+        buf.last_wall = Some(now);
+        buf.last_cap_pos = cap_pos_start as i64 + out.len() as i64;
     }
 }
 

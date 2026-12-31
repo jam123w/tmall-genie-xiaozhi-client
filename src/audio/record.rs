@@ -545,7 +545,7 @@ pub fn record_thread_wku(
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
-        echo_ref.read(&mut ref_buf);
+        echo_ref.read(total_out_frames, &mut ref_buf);
         {
             let src = &raw_buf[..RAW_FRAMES * CAP_CH];
             let uniq = RAW_FRAMES / 2; // 768 个 24k 唯一帧
