@@ -61,13 +61,14 @@ impl EchoReference {
         buf.pending.push_back(ScheduledChunk { due, samples });
         // Bound total queued reference (ready + pending) to ~2 seconds.
         let mut total: usize = buf.samples.len() + buf.pending.iter().map(|c| c.samples.len()).sum::<usize>();
-        while total > buf.max_len {
+        let max_len = buf.max_len;
+        while total > max_len {
             if !buf.samples.is_empty() {
-                let drop_n = (total - buf.max_len).min(buf.samples.len());
+                let drop_n = (total - max_len).min(buf.samples.len());
                 buf.samples.drain(..drop_n);
                 total -= drop_n;
             } else if let Some(front) = buf.pending.front_mut() {
-                let drop_n = (total - buf.max_len).min(front.samples.len());
+                let drop_n = (total - max_len).min(front.samples.len());
                 front.samples.drain(..drop_n);
                 total -= drop_n;
                 if front.samples.is_empty() {
