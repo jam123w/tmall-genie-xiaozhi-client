@@ -448,6 +448,8 @@ pub fn record_thread_wku(
     let mut ref_buf = vec![0i16; OUT_FRAMES];
     let mut mic_l = vec![0i16; OUT_FRAMES];
     let mut mic_r = vec![0i16; OUT_FRAMES];
+    let mut ch1_buf = vec![0i16; OUT_FRAMES];
+    let mut ch3_buf = vec![0i16; OUT_FRAMES];
     let mut clean_l = vec![0i16; OUT_FRAMES];
     let mut clean_r = vec![0i16; OUT_FRAMES];
     let mut aec_raw_l = vec![0i16; OUT_FRAMES];
@@ -515,7 +517,7 @@ pub fn record_thread_wku(
     let mut feed_errors: u64 = 0;
     // 诊断录音：检测到播放参考后，把“前 1 秒 + 后续 8 秒”的
     // [mic_l, ref, aec_raw_l, aec_raw_r] 写到 /data/xiaozhi/aec_diag.raw，用于离线分析。
-    let mut diag_ring: std::collections::VecDeque<(i16, i16, i16, i16)> =
+    let mut diag_ring: std::collections::VecDeque<[i16; 7]> =
         std::collections::VecDeque::with_capacity(16_512);
     let mut diag_file: Option<std::fs::File> = None;
     let mut diag_remaining: usize = 0;
@@ -562,6 +564,12 @@ pub fn record_thread_wku(
                 let m1b = src[s1 + 2] as f32;
                 mic_l[ff] = (m0a + (m0b - m0a) * frac) as i16;
                 mic_r[ff] = (m1a + (m1b - m1a) * frac) as i16;
+                let c1a = src[s0 + 1] as f32;
+                let c1b = src[s1 + 1] as f32;
+                let c3a = src[s0 + 3] as f32;
+                let c3b = src[s1 + 3] as f32;
+                ch1_buf[ff] = (c1a + (c1b - c1a) * frac) as i16;
+                ch3_buf[ff] = (c3a + (c3b - c3a) * frac) as i16;
             }
         }
         // 先做真正的声学回声消除：用调度后的播放参考把两路麦克风里的提示音扣掉。
@@ -588,7 +596,7 @@ pub fn record_thread_wku(
         // 诊断落盘（仅在首次出现明显播放参考时触发一次）
         if !diag_done {
             for ff in 0..OUT_FRAMES {
-                diag_ring.push_back((mic_l[ff], ref_buf[ff], aec_raw_l[ff], aec_raw_r[ff]));
+                diag_ring.push_back([mic_l[ff], mic_r[ff], ch1_buf[ff], ch3_buf[ff], ref_buf[ff], aec_raw_l[ff], aec_raw_r[ff]]);
                 if diag_ring.len() > 16_000 {
                     diag_ring.pop_front();
                 }
@@ -599,12 +607,11 @@ pub fn record_thread_wku(
                     match std::fs::File::create("/data/xiaozhi/aec_diag.raw") {
                         Ok(mut f) => {
                             use std::io::Write;
-                            let mut bytes = Vec::with_capacity(diag_ring.len() * 8);
-                            for &(m, r, al, ar) in diag_ring.iter() {
-                                bytes.extend_from_slice(&m.to_le_bytes());
-                                bytes.extend_from_slice(&r.to_le_bytes());
-                                bytes.extend_from_slice(&al.to_le_bytes());
-                                bytes.extend_from_slice(&ar.to_le_bytes());
+                            let mut bytes = Vec::with_capacity(diag_ring.len() * 14);
+                            for ch in diag_ring.iter() {
+                                for &v in ch.iter() {
+                                    bytes.extend_from_slice(&v.to_le_bytes());
+                                }
                             }
                             let _ = f.write_all(&bytes);
                             log::info!("[aec-dump] start /data/xiaozhi/aec_diag.raw pre_roll_frames={}", diag_ring.len());
@@ -619,9 +626,9 @@ pub fn record_thread_wku(
                 }
             } else if let Some(f) = diag_file.as_mut() {
                 use std::io::Write;
-                let mut bytes = Vec::with_capacity(OUT_FRAMES * 8);
+                let mut bytes = Vec::with_capacity(OUT_FRAMES * 14);
                 for ff in 0..OUT_FRAMES {
-                    for &v in &[mic_l[ff], ref_buf[ff], aec_raw_l[ff], aec_raw_r[ff]] {
+                    for &v in &[mic_l[ff], mic_r[ff], ch1_buf[ff], ch3_buf[ff], ref_buf[ff], aec_raw_l[ff], aec_raw_r[ff]] {
                         bytes.extend_from_slice(&v.to_le_bytes());
                     }
                 }
