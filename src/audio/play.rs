@@ -101,22 +101,7 @@ pub fn play_thread(
                         if pcm_data.is_empty() {
                             continue;
                         }
-                        // Feed the decoded playback into the AEC reference ring
-                        // before blocking on ALSA writes; the ring drains at the
-                        // capture rate and tracks the actual playback timeline.
                         let total_frames = pcm_data.len() / actual_channels as usize;
-                        reference_tap.push_interleaved(&pcm_data, actual_channels);
-                        if total_frames > 0 {
-                            ref_packets += 1;
-                            ref_frames += total_frames as u64;
-                            if ref_packets == 1 || ref_packets % 50 == 0 {
-                                log::info!(
-                                    "[play] ref tap packets={} pcm_frames={}",
-                                    ref_packets,
-                                    ref_frames
-                                );
-                            }
-                        }
                         // Write decoded PCM to ALSA with retry loop to handle
                         // short writes and XRUN recovery without losing frames.
                         let mut frames_written = 0;
@@ -152,6 +137,30 @@ pub fn play_thread(
                                         break;
                                     }
                                 }
+                            }
+                        }
+                        // Schedule AEC reference only after writing to ALSA, using
+                        // snd_pcm_delay() to account for the queued playback buffer.
+                        // Pushing at decode time put the reference ~170ms ahead of
+                        // the actual speaker output, so libace AEC could not cancel it.
+                        if frames_written > 0 {
+                            let delay_frames = pcm.delay().unwrap_or(0).max(0) as usize;
+                            let ahead_frames = delay_frames.saturating_sub(frames_written);
+                            let written_samples = frames_written * actual_channels as usize;
+                            reference_tap.push_interleaved(
+                                &pcm_data[..written_samples],
+                                actual_channels,
+                                ahead_frames,
+                            );
+                            ref_packets += 1;
+                            ref_frames += frames_written as u64;
+                            if ref_packets == 1 || ref_packets % 50 == 0 {
+                                log::info!(
+                                    "[play] ref tap packets={} pcm_frames={} delay_frames={}",
+                                    ref_packets,
+                                    ref_frames,
+                                    delay_frames
+                                );
                             }
                         }
                     }

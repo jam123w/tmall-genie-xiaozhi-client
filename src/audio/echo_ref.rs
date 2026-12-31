@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::speex::Resampler;
 
@@ -16,8 +17,16 @@ pub struct EchoReference {
     inner: Arc<Mutex<RefBuffer>>,
 }
 
+struct ScheduledChunk {
+    due: Instant,
+    samples: Vec<i16>,
+}
+
 struct RefBuffer {
+    /// 已到出声时刻、等待捕获线程按 16k 节拍取走的参考样本。
     samples: VecDeque<i16>,
+    /// 已写入 ALSA、但还没真正播出的参考样本（按预计出声时间排序）。
+    pending: VecDeque<ScheduledChunk>,
     max_len: usize,
 }
 
@@ -28,13 +37,15 @@ impl EchoReference {
         Self {
             inner: Arc::new(Mutex::new(RefBuffer {
                 samples: VecDeque::with_capacity(max_len),
+                pending: VecDeque::new(),
                 max_len,
             })),
         }
     }
 
-    /// Push mono reference samples (already at capture sample rate).
-    pub fn push_mono(&self, mono: &[i16]) {
+    /// Schedule mono reference samples (already at capture sample rate) to be
+    /// consumed when they are actually expected at the speaker.
+    pub fn schedule_mono(&self, due: Instant, mono: &[i16]) {
         if mono.is_empty() {
             return;
         }
@@ -42,19 +53,39 @@ impl EchoReference {
             Ok(b) => b,
             Err(_) => return,
         };
-        if mono.len() >= buf.max_len {
-            buf.samples.clear();
-            let start = mono.len() - buf.max_len;
-            buf.samples.extend(mono[start..].iter().copied());
-            return;
+        let mut samples = mono.to_vec();
+        if samples.len() > buf.max_len {
+            let start = samples.len() - buf.max_len;
+            samples.drain(..start);
         }
-        while buf.samples.len() + mono.len() > buf.max_len {
-            buf.samples.pop_front();
+        buf.pending.push_back(ScheduledChunk { due, samples });
+        // Bound total queued reference (ready + pending) to ~2 seconds.
+        let mut total: usize = buf.samples.len() + buf.pending.iter().map(|c| c.samples.len()).sum::<usize>();
+        while total > buf.max_len {
+            if !buf.samples.is_empty() {
+                let drop_n = (total - buf.max_len).min(buf.samples.len());
+                buf.samples.drain(..drop_n);
+                total -= drop_n;
+            } else if let Some(front) = buf.pending.front_mut() {
+                let drop_n = (total - buf.max_len).min(front.samples.len());
+                front.samples.drain(..drop_n);
+                total -= drop_n;
+                if front.samples.is_empty() {
+                    buf.pending.pop_front();
+                }
+            } else {
+                break;
+            }
         }
-        buf.samples.extend(mono.iter().copied());
     }
 
-    /// Fill `out` with the next reference samples; pad with silence if empty.
+    /// Push mono reference samples immediately (legacy/fallback path).
+    pub fn push_mono(&self, mono: &[i16]) {
+        self.schedule_mono(Instant::now(), mono);
+    }
+
+    /// Fill `out` with reference samples whose estimated playback time has
+    /// arrived; pad with silence if the queue is empty.
     pub fn read(&self, out: &mut [i16]) {
         let mut buf = match self.inner.lock() {
             Ok(b) => b,
@@ -63,6 +94,19 @@ impl EchoReference {
                 return;
             }
         };
+        let now = Instant::now();
+        while let Some(front) = buf.pending.front() {
+            if front.due > now {
+                break;
+            }
+            let chunk = buf.pending.pop_front().unwrap();
+            let room = buf.max_len.saturating_sub(buf.samples.len());
+            if room > 0 {
+                let keep = chunk.samples.len().min(room);
+                let start = chunk.samples.len() - keep;
+                buf.samples.extend(chunk.samples[start..].iter().copied());
+            }
+        }
         let take = out.len().min(buf.samples.len());
         for slot in out.iter_mut().take(take) {
             *slot = buf.samples.pop_front().unwrap_or(0);
@@ -80,6 +124,7 @@ pub struct ReferenceTap {
     resampler: Resampler,
     input_rate: u32,
     output_rate: u32,
+    playback_rate: u32,
     mono: Vec<i16>,
     resampled: Vec<i16>,
 }
@@ -96,14 +141,17 @@ impl ReferenceTap {
             resampler,
             input_rate: playback_rate.max(1),
             output_rate: capture_rate.max(1),
+            playback_rate: playback_rate.max(1),
             mono: Vec::new(),
             resampled: Vec::new(),
         })
     }
 
     /// Downmix interleaved playback PCM to mono, resample to capture rate and
-    /// append to the shared reference ring buffer.
-    pub fn push_interleaved(&mut self, pcm: &[i16], channels: u32) {
+    /// schedule it for the estimated actual speaker playback time.
+    /// `delay_frames` is the ALSA playback delay minus the current packet's
+    /// frames (frames still queued before this packet starts playing).
+    pub fn push_interleaved(&mut self, pcm: &[i16], channels: u32, delay_frames: usize) {
         if pcm.is_empty() {
             return;
         }
@@ -140,7 +188,9 @@ impl ReferenceTap {
             Ok((_consumed, produced)) => {
                 let n = produced as usize;
                 if n > 0 {
-                    self.echo_ref.push_mono(&self.resampled[..n]);
+                    let delay_secs = delay_frames as f64 / self.playback_rate as f64;
+                    let due = Instant::now() + std::time::Duration::from_secs_f64(delay_secs);
+                    self.echo_ref.schedule_mono(due, &self.resampled[..n]);
                 }
             }
             Err(e) => log::warn!("Echo reference resample failed: {}", e),
