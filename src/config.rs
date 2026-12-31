@@ -224,8 +224,7 @@ impl Config {
 
         // 校验唤醒 listen_mode
         if self.wakeword.enabled {
-            // external_cmd 非空 = 真正本地 KWS 严格门控；
-            // 为空时退化为旧的本地能量 VAD + 云端 STT 校验（仅作兜底）
+            // 启用原厂 wku 本地唤醒时只允许 auto / manual 两种 listen 模式
             if !matches!(self.wakeword.listen_mode.as_str(), "auto" | "manual") {
                 anyhow::bail!(
                     "配置错误：wakeword.listen_mode={:?} 只能是 auto 或 manual",

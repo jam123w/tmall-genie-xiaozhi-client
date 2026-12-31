@@ -7,8 +7,9 @@
 #
 # 脚本会做：
 #   1. 把二进制/配置/唤醒脚本放到 /data/xiaozhi（/ 是只读的，/data 可写）
-#   2. 停止并禁用原厂语音/OTA/蓝牙相关 systemd 服务：
-#      appmainprog、smartbox、ota、upgrade_app、6627_btservice、launcher_6627、ims、wmtd、factory 等
+#   2. 停止并禁用原厂语音/OTA相关 systemd 服务：
+#      appmainprog、smartbox、ota、upgrade_app、launcher_6627、ims、wmtd、factory 等
+#      （保留 6627_btservice，供客户端本地蓝牙语音控制使用）
 #   3. 安装并启动 xiaozhi.service（/etc/systemd/system/xiaozhi.service）
 #
 # 注意：会改动原厂服务启停状态（可通过恢复原厂固件/镜像还原）。
@@ -44,10 +45,6 @@ mkdir -p "$INSTALL_DIR/scripts" "$INSTALL_DIR/logs"
 cp -f "$BIN_SRC" "$INSTALL_DIR/xiaozhi_linux_rs"
 chmod 755 "$INSTALL_DIR/xiaozhi_linux_rs"
 
-if [ -f "$REPO_ROOT/scripts/wakeword_sherpa_kws.sh" ]; then
-  cp -f "$REPO_ROOT/scripts/wakeword_sherpa_kws.sh" "$INSTALL_DIR/scripts/wakeword_sherpa_kws.sh"
-  chmod 755 "$INSTALL_DIR/scripts/wakeword_sherpa_kws.sh"
-fi
 if [ -f "$REPO_ROOT/scripts/mcp_iot_fallback.sh" ]; then
   cp -f "$REPO_ROOT/scripts/mcp_iot_fallback.sh" "$INSTALL_DIR/scripts/mcp_iot_fallback.sh"
   chmod 755 "$INSTALL_DIR/scripts/mcp_iot_fallback.sh"
@@ -56,17 +53,6 @@ if [ -f "$SCRIPT_DIR/audio_init.sh" ]; then
   cp -f "$SCRIPT_DIR/audio_init.sh" "$INSTALL_DIR/audio_init.sh"
   chmod 755 "$INSTALL_DIR/audio_init.sh"
 fi
-
-# 本地 KWS 资源（sherpa_kws + model + keywords.txt）：如果仓库根或脚本目录提供了 kws 目录就一并部署
-for kws_src in "$REPO_ROOT/kws" "$SCRIPT_DIR/kws"; do
-  if [ -d "$kws_src" ] && [ -f "$kws_src/sherpa_kws" ]; then
-    mkdir -p "$INSTALL_DIR/kws"
-    cp -a "$kws_src/." "$INSTALL_DIR/kws/"
-    chmod 755 "$INSTALL_DIR/kws/sherpa_kws"
-    echo "已部署本地 KWS 资源: $INSTALL_DIR/kws"
-    break
-  fi
-done
 
 if [ ! -f "$INSTALL_DIR/xiaozhi_config.json" ]; then
   cp -f "$SCRIPT_DIR/xiaozhi_config.json" "$INSTALL_DIR/xiaozhi_config.json"
@@ -80,13 +66,13 @@ if [ -x "$INSTALL_DIR/audio_init.sh" ]; then
   "$INSTALL_DIR/audio_init.sh" || true
 fi
 
-# 采集用 ALSA 插件：genie_tdm(dsnoop 共享 hw:0,1) + genie_cap(主程序) + genie_kws(本地 KWS)
+# 采集用 ALSA 插件：原厂 wku 路径直接独占 hw:0,1，这里保留 genie_tdm/genie_cap 兼容旧回退前端
 if [ -f "$SCRIPT_DIR/asoundrc" ]; then
   if [ -f /home/root/.asoundrc ] && ! cmp -s "$SCRIPT_DIR/asoundrc" /home/root/.asoundrc 2>/dev/null; then
     cp -f /home/root/.asoundrc "/home/root/.asoundrc.bak-$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
   fi
   cp -f "$SCRIPT_DIR/asoundrc" /home/root/.asoundrc
-  echo "已写入 /home/root/.asoundrc (genie_tdm dsnoop + genie_cap + genie_kws)"
+  echo "已写入 /home/root/.asoundrc (genie_tdm dsnoop + genie_cap)"
 fi
 
 echo "== 2. 音频/串口环境自检 =="
@@ -94,7 +80,7 @@ command -v aplay >/dev/null 2>&1 && aplay -l 2>/dev/null | head -20 || true
 command -v arecord >/dev/null 2>&1 && arecord -l 2>/dev/null | head -20 || true
 
 echo "== 3. 停止并禁用原厂服务 =="
-ORIG_SERVICES="appmainprog smartbox ota upgrade_app 6627_btservice launcher_6627 ims wmtd factory presmartbox preota"
+ORIG_SERVICES="appmainprog smartbox ota upgrade_app launcher_6627 ims wmtd factory presmartbox preota"
 for s in $ORIG_SERVICES; do
   systemctl stop "$s.service" 2>/dev/null || true
 done
@@ -103,7 +89,10 @@ pkill -f '/usr/bin/appmainprog' 2>/dev/null || true
 pkill -f '/usr/lib/smartbox/smart_box' 2>/dev/null || true
 pkill -f '/usr/lib/smartbox/ota' 2>/dev/null || true
 pkill -f '6620_launcher' 2>/dev/null || true
-pkill -f '/usr/bin/btservice' 2>/dev/null || true
+# 原厂 MTK 蓝牙服务提供蓝牙 RPC 接口，本地“打开蓝牙/蓝牙配对”指令依赖它，必须保留运行
+systemctl start 6627_btservice.service 2>/dev/null || true
+# 旧版 sherpa_kws 外部唤醒进程不再需要，避免占用麦克风
+pkill -f 'sherpa_kws' 2>/dev/null || true
 
 # / 可能是只读挂载，尝试 remount rw 才能写 /etc/systemd/system
 if ! touch /etc/.xiaozhi_rw_test 2>/dev/null; then

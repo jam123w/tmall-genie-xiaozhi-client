@@ -78,6 +78,22 @@ struct Features {
 // 在编译时读取 config.toml 并设置环境变量
 fn main() {
     println!("cargo:rerun-if-changed=config.toml");
+    println!("cargo:rerun-if-changed=src/wku_shim.c");
+    println!("cargo:rerun-if-changed=src/bt_shim.c");
+
+    // 原厂 alispeech wku 引擎的 C shim（dlopen libwakeup_sync_api.so）
+    cc::Build::new()
+        .file("src/wku_shim.c")
+        .pic(true)
+        .opt_level(2)
+        .compile("wku_shim");
+
+    // 原厂 MTK 蓝牙 RPC 客户端 shim（dlopen libmtk_bt_service_client.so）
+    cc::Build::new()
+        .file("src/bt_shim.c")
+        .pic(true)
+        .opt_level(2)
+        .compile("bt_shim");
 
     let config_path = Path::new("config.toml");
     if !config_path.exists() {

@@ -82,16 +82,17 @@ wpa_cli_bin = "wpa_cli"
 # 方糖原厂固件 /etc/wpa_supplicant.conf 配置的是 ctrl_interface=/tmp/wpa_supplicant，会自动命中
 wpa_ctrl_dir = ""
 
-# 语音唤醒：本地 KWS 进程严格门控，命中“你好，小智”前不上传任何音频
+# 语音唤醒：原厂 alispeech wku 本地唤醒（“天猫精灵 / 你好天猫”及本地控制词）
+# 命中前不上传任何音频；采集、唤醒、降噪都在客户端进程内完成，不再启动外部 KWS 进程。
 [wakeword]
-# 是否启用语音唤醒；必须同时把 [features] auto_listen 设为 false
+# 是否启用原厂 wku 本地唤醒；必须同时把 [features] auto_listen 设为 false
 enabled = true
-# 本地 KWS 唤醒引擎命令；非空时启用严格本地唤醒（未命中不上传），运行 scripts/wakeword_sherpa_kws.sh
-# 留空则退化为旧的内置能量 VAD + 云端 STT 校验（会先上传语音，仅作无 KWS 时兜底）
-external_cmd = "./scripts/wakeword_sherpa_kws.sh"
-# 唤醒词（用于日志/兼容匹配；sherpa KWS 输出中的 "keyword" JSON 字段也会触发）
-wake_word = "你好，小智"
-# 两次唤醒最小间隔（毫秒）
-cooldown_ms = 1500
+# 唤醒词显示名（原厂 wku 模型固定支持“天猫精灵 / 你好天猫”，不支持任意自定义词）
+wake_word = "天猫精灵"
 # 唤醒后发送给小智服务端的 listen mode：auto 或 manual
 listen_mode = "auto"
+# 原厂 wku 模型与 libace 路径（rootfs / data 分区自带）
+wku_res_path = "/usr/lib/smartbox/alispeech/wku.v6.0.3.0723.c1.bin"
+wku_libace_path = "/data/smartbox/alispeech/libace.so"
+# 直接独占采集设备：hw:0,1（48kHz/4ch/S16_LE，真实双麦在 ch0/ch2）
+wku_capture_device = "hw:0,1"

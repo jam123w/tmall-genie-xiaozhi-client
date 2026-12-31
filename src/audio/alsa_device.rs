@@ -20,6 +20,24 @@ pub fn open_capture(device: &str, sample_rate: u32, channels: u32) -> Result<(PC
     open_pcm(device, Direction::Capture, sample_rate, channels, None, "Capture")
 }
 
+/// Open a PCM capture device with a preferred period size (frames).
+/// Used by the original wku front-end to keep TDM capture latency low (~32ms).
+pub fn open_capture_with_period(
+    device: &str,
+    sample_rate: u32,
+    channels: u32,
+    period_size: usize,
+) -> Result<(PCM, AlsaParams)> {
+    open_pcm(
+        device,
+        Direction::Capture,
+        sample_rate,
+        channels,
+        Some(period_size),
+        "Capture",
+    )
+}
+
 /// Open a PCM device for playback.
 pub fn open_playback(
     device: &str,

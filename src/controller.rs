@@ -1,10 +1,12 @@
 use crate::audio_bridge::{AudioBridge, AudioEvent};
+use crate::bt::{self, BluetoothCommand};
 use crate::config::Config;
 use crate::gui_bridge::{GuiBridge, GuiEvent};
 use crate::led;
 use crate::net_link::{NetCommand, NetEvent};
 use crate::protocol::ServerMessage;
 use crate::state_machine::SystemState;
+use crate::volume;
 use crate::wakeword::WakeEvent;
 use serde_json;
 use std::sync::Arc;
@@ -28,9 +30,8 @@ pub struct CoreController {
     rejected_until: Option<Instant>,
     /// True while waiting for STT to verify a locally-detected wake utterance.
     wake_verifying: bool,
-    /// 旧式“本地能量 VAD 触发一轮上传，再由云端 STT 文本校验唤醒词”的门控；
-    /// 仅在 wakeword.enabled=true 且 external_cmd 为空时启用。
-    /// 配置了本地 KWS 进程时完全关闭该路径，确保未命中唤醒词前一个音频包都不上传。
+    /// 旧式“本地能量 VAD 触发上传再由云端 STT 校验”的门控；接入原厂 wku 后恒为 false，
+    /// 确保未本地命中唤醒词前一个音频包都不上传。
     wake_gate_enabled: bool,
     /// Ignore local VAD briefly after TTS stops (speaker tail / echo).
     vad_cooldown_until: Option<Instant>,
@@ -66,8 +67,8 @@ impl CoreController {
             rejected_reply: false,
             rejected_until: None,
             wake_verifying: false,
-            wake_gate_enabled: config.wakeword.enabled
-                && config.wakeword.external_cmd.trim().is_empty(),
+            // 原厂 wku 是严格本地唤醒：未命中前一个音频包都不上传，旧 VAD 门控完全关闭。
+            wake_gate_enabled: false,
             vad_cooldown_until: None,
             followup_until: None,
             upload_suppress_until: None,
@@ -124,11 +125,64 @@ impl CoreController {
         }
     }
 
-    /// 处理本地语音唤醒事件（外部 KWS 或按键触发）：
+    /// 处理原厂 wku 本地命中事件：
+    /// - “天猫精灵 / 你好天猫”（以及本地“打开”）进入唤醒/打断流程；
+    /// - “声音大一点 / 声音小一点”直接本地调节 ALSA 音量；
+    /// - “精灵退出 / 精灵暂停 / 关闭”停止播报并回到 Idle；
+    /// - “下一首 / 下一个”等原厂生态指令暂不实现，仅记录日志。
+    pub async fn handle_wake_event(&mut self, event: WakeEvent) {
+        match event.pinyin.as_str() {
+            "tian mao jing ling" | "ni hao tian mao" | "da kai" => {
+                log::info!(
+                    "Active wake/local open: {} ({}) score={:.3}",
+                    event.phrase,
+                    event.pinyin,
+                    event.score
+                );
+                self.handle_active_wake().await;
+            }
+            "sheng yin da yi dian" | "sheng yin xiao yi dian" => {
+                let delta = if event.pinyin == "sheng yin da yi dian" { 10 } else { -10 };
+                let new_vol = volume::adjust_volume(delta);
+                log::info!(
+                    "Local volume shortcut: {} ({}) -> {}%",
+                    event.phrase,
+                    event.pinyin,
+                    new_vol
+                );
+            }
+            "guan bi" | "jing ling tui chu" | "jing ling zan ting" | "jing ling ting zhi" => {
+                log::info!(
+                    "Local exit/suspend shortcut: {} ({})",
+                    event.phrase,
+                    event.pinyin
+                );
+                self.handle_close_command(&event.phrase).await;
+            }
+            "xia yi shou" | "xia yi ge" | "shang yi shou" | "shang yi ge"
+            | "quan ping bo fang" | "ji xv bo fang" => {
+                log::info!(
+                    "Local shortcut '{}' ({}) is not implemented yet; ignored",
+                    event.phrase,
+                    event.pinyin
+                );
+            }
+            other => {
+                log::info!(
+                    "Ignoring unknown local wku word: {} ({}) score={:.3}",
+                    event.phrase,
+                    other,
+                    event.score
+                );
+            }
+        }
+    }
+
+    /// 主动唤醒（“天猫精灵 / 你好天猫 / 打开”）流程：
     /// - Idle：开启聆听并播放“我在，你说”应答；
     /// - 正在播报 TTS：立刻打断当前播报（含清空本地播放缓冲），开启新一轮聆听并应答；
     /// - 已在聆听 / 等待 STT 时忽略重复命中。
-    pub async fn handle_wake_event(&mut self, _event: WakeEvent) {
+    async fn handle_active_wake(&mut self) {
         self.clear_expired_rejection();
         let was_speaking = self.state == SystemState::Speaking || self.tts_playing;
         if was_speaking {
@@ -228,7 +282,31 @@ impl CoreController {
 
     /// 用户说出明确的关闭词：立即中止本轮回复/播报并回到 Idle，等待下一次唤醒。
     async fn handle_close_command(&mut self, text: &str) {
-        log::info!("Close command detected: \"{}\"; stopping playback and returning to Idle", text);
+        self.complete_local_command(text, "Close command").await;
+    }
+
+    /// 本地拦截“打开蓝牙 / 打开蓝牙配对 / 关闭蓝牙”等云端 STT 文本，
+    /// 直接调用原厂 MTK 蓝牙 RPC 接口，不走云端大模型/MCP。
+    async fn handle_bluetooth_command(&mut self, cmd: BluetoothCommand, text: &str) {
+        log::info!(
+            "Bluetooth local command detected: \"{}\" -> {}",
+            text,
+            cmd.label()
+        );
+        std::thread::spawn(move || match bt::execute(cmd) {
+            Ok(()) => log::info!("Bluetooth command '{}' succeeded", cmd.label()),
+            Err(e) => log::error!("Bluetooth command '{}' failed: {}", cmd.label(), e),
+        });
+        self.complete_local_command(text, "Bluetooth command").await;
+    }
+
+    /// 本地控制命令收尾：中止当前云端会话、停止本地播放并回到 Idle。
+    async fn complete_local_command(&mut self, text: &str, kind: &str) {
+        log::info!(
+            "{} detected: \"{}\"; stopping playback and returning to Idle",
+            kind,
+            text
+        );
         self.audio_bridge.flush_playback();
         let session_id = self.current_session_id.as_deref().unwrap_or("");
         let abort_cmd = format!(r#"{{"session_id":"{}","type":"abort"}}"#, session_id);
@@ -469,6 +547,10 @@ impl CoreController {
                         self.handle_close_command(&text_content).await;
                         return;
                     }
+                    if let Some(cmd) = parse_bluetooth_command(&text_content) {
+                        self.handle_bluetooth_command(cmd, &text_content).await;
+                        return;
+                    }
                     // 新一轮用户语音已经到达，旧播报的拦截解除，后面的 TTS 属于新回复。
                     self.barge_in_pending = false;
                     led::off();
@@ -615,6 +697,43 @@ fn is_wake_text(text: &str, wake_word: &str) -> bool {
     }
     // 兜底：说了“你好 + 小...”但被 ASR 识别成其它同音字
     norm.contains("你好") && norm.contains("小")
+}
+
+/// 识别本地蓝牙控制指令。只匹配短句，避免把“蓝牙怎么打开”这类提问误判成控制命令。
+fn parse_bluetooth_command(text: &str) -> Option<BluetoothCommand> {
+    let norm: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !"，。,.！!？?、：:；;\"'“”‘’~～".contains(*c)
+        })
+        .collect();
+    if norm.is_empty() || norm.chars().count() > 16 || !norm.contains("蓝牙") {
+        return None;
+    }
+    const QUESTION_WORDS: &[&str] = &[
+        "怎么", "为什么", "什么", "如何", "吗", "能不能", "可不可以", "可以吗",
+        "是否", "哪个", "介绍", "是什么", "在哪",
+    ];
+    if QUESTION_WORDS.iter().any(|w| norm.contains(w)) {
+        return None;
+    }
+    if ["关闭", "关掉", "关上", "关了", "关一下"]
+        .iter()
+        .any(|w| norm.contains(w))
+    {
+        return Some(BluetoothCommand::Off);
+    }
+    if norm.contains("配对") {
+        return Some(BluetoothCommand::Pairing);
+    }
+    if ["打开", "开启", "开一下", "开蓝牙", "把蓝牙开", "蓝牙开"]
+        .iter()
+        .any(|w| norm.contains(w))
+    {
+        return Some(BluetoothCommand::On);
+    }
+    None
 }
 
 /// 是否为明确的“结束对话/闭嘴”指令。只匹配短句，避免把“闭嘴英语怎么说”

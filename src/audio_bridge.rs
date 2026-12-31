@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::wakeword::WakeEvent;
 use tokio::sync::mpsc;
 use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, PlayPacket};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +28,11 @@ impl AudioBridge {
     ///
     /// Recording data is forwarded as `AudioEvent::AudioData` via `tx`.
     /// Call `send_audio()` to send Opus packets for playback.
-    pub fn start(config: &Config, tx: mpsc::Sender<AudioEvent>) -> anyhow::Result<Self> {
+    pub fn start(
+        config: &Config,
+        tx: mpsc::Sender<AudioEvent>,
+        wake_tx: mpsc::UnboundedSender<WakeEvent>,
+    ) -> anyhow::Result<Self> {
         let audio_config = AudioConfig {
             capture_device: config.capture_device.to_string(),
             playback_device: config.playback_device.to_string(),
@@ -48,15 +53,73 @@ impl AudioBridge {
         let play_epoch = Arc::new(AtomicU64::new(0));
 
         log::info!(
-            "AudioBridge: capture_device=\"{}\", playback_device=\"{}\"",
-            audio_config.capture_device, audio_config.playback_device,
+            "AudioBridge: capture_device=\"{}\", playback_device=\"{}\", wakeword_enabled={}",
+            audio_config.capture_device, audio_config.playback_device, config.wakeword.enabled,
         );
+
+        // 原厂 wku 回调出口：唤醒/本地控制词走 wake_tx，实时 SGP PCM 走编码线程。
+        if config.wakeword.enabled {
+            let (sgp_tx, sgp_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+            crate::wku::install_channels(wake_tx, sgp_tx);
+            let sgp_cap_tx = cap_tx.clone();
+            let opus_rate = audio_config.opus_sample_rate;
+            let opus_ch = audio_config.opus_channels;
+            let opus_bitrate = audio_config.opus_bitrate;
+            let frame_ms = audio_config.encode_frame_duration_ms;
+            let _sgp_handle = std::thread::Builder::new()
+                .name("wku-sgp-opus".into())
+                .spawn(move || {
+                    let mut encoder = match OpusEncoder::new(
+                        16_000,
+                        1,
+                        frame_ms,
+                        opus_rate,
+                        opus_ch,
+                        opus_bitrate,
+                    ) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            log::error!("WKU SGP Opus 编码器初始化失败: {:#}", e);
+                            return;
+                        }
+                    };
+                    let frame_samples = encoder.input_frame_samples().max(1);
+                    let mut pending: Vec<i16> = Vec::with_capacity(frame_samples * 3);
+                    while let Ok(bytes) = sgp_rx.recv() {
+                        pending.reserve(bytes.len() / 2);
+                        for pair in bytes.chunks_exact(2) {
+                            pending.push(i16::from_le_bytes([pair[0], pair[1]]));
+                        }
+                        while pending.len() >= frame_samples {
+                            let frame: Vec<i16> = pending.drain(..frame_samples).collect();
+                            match encoder.encode(&frame) {
+                                Ok(data) if !data.is_empty() => {
+                                    if sgp_cap_tx
+                                        .blocking_send(AudioCaptureEvent::Audio(data))
+                                        .is_err()
+                                    {
+                                        log::warn!("WKU SGP Opus 接收端已关闭");
+                                        return;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => log::error!("WKU SGP Opus 编码失败: {}", e),
+                            }
+                        }
+                        // 防止异常情况下积压过多 PCM
+                        if pending.len() > frame_samples * 16 {
+                            pending.clear();
+                        }
+                    }
+                })?;
+        }
 
         let audio_system = AudioSystem::start(
             audio_config.clone(),
             cap_tx,
             play_rx,
             play_epoch.clone(),
+            config.wakeword.clone(),
         )?;
 
         // Forward recording Opus data and local VAD events as AudioEvent

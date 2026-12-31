@@ -1,7 +1,6 @@
 # Tmall Genie C1 MT8516 TDM capture: 4ch 48k S16, real mics on ch0 and ch2
 # (ch1/ch3 are fixed ±4096 garbage).
-# Use one dsnoop slave so the xiaozhi recorder (genie_cap) and local KWS process
-# (genie_kws) can capture the same TDM stream simultaneously.
+# 原厂 wku 路径直接独占 hw:0,1；genie_tdm/genie_cap 仅保留给旧回退前端（wakeword.enabled=false）。
 pcm.genie_tdm {
     type dsnoop
     ipc_key 112233
@@ -21,8 +20,3 @@ pcm.genie_cap {
     ttable.1.2 1
 }
 
-pcm.genie_kws {
-    type plug
-    slave { pcm "genie_tdm" }
-    ttable.0.0 1
-}

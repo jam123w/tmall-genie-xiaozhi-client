@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use super::alsa_device;
 use super::audio_system::AudioConfig;
@@ -210,5 +210,137 @@ pub fn record_thread(
     }
 
     log::info!("Recording stopped");
+    Ok(())
+}
+
+
+/// 原厂 wku 本地唤醒/前端采集线程（方糖 C1 MT8516）。
+///
+/// 直接独占 `hw:0,1` 以 48kHz/4ch/S16_LE 读取 TDM：
+///   - 硬件每个 24k 样本重复两次，ch0/ch2 是两路麦克风，ch1/ch3 为无效数据；
+///   - 取每对重复样本中的第一个得到 24k 有效帧，再 3:2 线性重采样到 16k；
+///   - 每 512 帧（32ms）组成 `[mic0, mic1, 0, playback_ref]` 喂给原厂 wku 引擎；
+///   - 唤醒/本地控制词由 cb_wku 回调，实时降噪后的 SGP PCM 由 cb_sgp 回调，
+///     再经独立编码线程 Opus(16k->24k/20ms) 上传给云端（未唤醒时控制器直接丢弃）。
+pub fn record_thread_wku(
+    _config: &AudioConfig,
+    wake_cfg: &crate::wakeword::WakeWordConfig,
+    cap_tx: mpsc::Sender<AudioCaptureEvent>,
+    running: &AtomicBool,
+    echo_ref: EchoReference,
+) -> Result<()> {
+    const CAP_RATE: u32 = 48_000;
+    const CAP_CH: usize = 4;
+    const RAW_FRAMES: usize = 1536; // 48k 32ms -> 24k 768 -> 16k 512
+    const OUT_FRAMES: usize = 512;
+
+    let (pcm, params) = alsa_device::open_capture_with_period(
+        &wake_cfg.wku_capture_device,
+        CAP_RATE,
+        CAP_CH as u32,
+        RAW_FRAMES,
+    )?;
+    if params.sample_rate != CAP_RATE || params.channels as usize != CAP_CH {
+        bail!(
+            "WKU 采集要求 {}Hz/{}ch，但设备 {} 协商结果为 {}Hz/{}ch",
+            CAP_RATE,
+            CAP_CH,
+            wake_cfg.wku_capture_device,
+            params.sample_rate,
+            params.channels
+        );
+    }
+
+    // 先启动原厂 wku 引擎，再进入采集循环
+    if let Err(e) = crate::wku::start_engine(wake_cfg) {
+        log::error!("WKU 引擎启动失败: {:#}", e);
+        return Err(e);
+    }
+
+    let io = pcm.io_i16()?;
+    let mut read_buf = vec![0i16; RAW_FRAMES * CAP_CH];
+    let mut stage: Vec<i16> = Vec::with_capacity(RAW_FRAMES * CAP_CH * 2);
+    let mut out = vec![0i16; OUT_FRAMES * CAP_CH];
+    let mut ref_buf = vec![0i16; OUT_FRAMES];
+
+    log::info!(
+        "WKU 采集已启动: device={} rate={} ch={} period={} -> 24k->16k / 512帧喂入 (ref=playback)",
+        wake_cfg.wku_capture_device,
+        params.sample_rate,
+        params.channels,
+        params.period_size
+    );
+
+    let mut total_out_frames: u64 = 0;
+    let mut feed_errors: u64 = 0;
+
+    while running.load(Ordering::Relaxed) {
+        match io.readi(&mut read_buf) {
+            Ok(n) if n > 0 => {
+                let n = n.min(RAW_FRAMES);
+                stage.extend_from_slice(&read_buf[..n * CAP_CH]);
+
+                while stage.len() >= RAW_FRAMES * CAP_CH {
+                    // 每 32ms 消费一帧播放参考（16kHz 单声道）
+                    echo_ref.read(&mut ref_buf);
+                    {
+                        let src = &stage[..RAW_FRAMES * CAP_CH];
+                        let uniq = RAW_FRAMES / 2; // 768 个 24k 唯一帧
+                        for ff in 0..OUT_FRAMES {
+                            let pos = ff as f64 * 1.5; // 24k -> 16k
+                            let mut i0 = pos as usize;
+                            let frac = (pos - i0 as f64) as f32;
+                            let mut i1 = i0 + 1;
+                            if i0 >= uniq {
+                                i0 = uniq - 1;
+                            }
+                            if i1 >= uniq {
+                                i1 = uniq - 1;
+                            }
+                            let s0 = (i0 * 2) * CAP_CH;
+                            let s1 = (i1 * 2) * CAP_CH;
+                            let m0a = src[s0] as f32;
+                            let m0b = src[s1] as f32;
+                            let m1a = src[s0 + 2] as f32;
+                            let m1b = src[s1 + 2] as f32;
+                            out[ff * CAP_CH] = (m0a + (m0b - m0a) * frac) as i16;
+                            out[ff * CAP_CH + 1] = (m1a + (m1b - m1a) * frac) as i16;
+                            out[ff * CAP_CH + 2] = 0;
+                            out[ff * CAP_CH + 3] = ref_buf[ff];
+                        }
+                    }
+                    let rc = crate::wku::feed(&out);
+                    if rc != 0 {
+                        feed_errors += 1;
+                        if feed_errors <= 5 || feed_errors % 200 == 0 {
+                            log::warn!("wku_feed 返回 {} (累计 {})", rc, feed_errors);
+                        }
+                    }
+                    total_out_frames += OUT_FRAMES as u64;
+                    stage.drain(..RAW_FRAMES * CAP_CH);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("WKU ALSA 采集错误: {}，尝试恢复...", e);
+                if let Err(e2) = pcm.prepare() {
+                    log::error!("WKU ALSA 恢复失败: {}", e2);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if !running.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    crate::wku::stop_engine();
+    log::info!(
+        "WKU 采集已停止: 处理 16k 帧 {} ({}ms), feed_errors={}, cap_tx_closed={}",
+        total_out_frames,
+        total_out_frames * 1000 / 16_000,
+        feed_errors,
+        cap_tx.is_closed()
+    );
     Ok(())
 }

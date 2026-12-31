@@ -12,7 +12,8 @@ use anyhow::Result;
 
 use super::echo_ref::EchoReference;
 use super::play::play_thread;
-use super::record::record_thread;
+use super::record::{record_thread, record_thread_wku};
+use crate::wakeword::WakeWordConfig;
 use super::{AudioCaptureEvent, PlayPacket};
 
 /// Audio system configuration.
@@ -80,32 +81,49 @@ impl AudioSystem {
     /// * `opus_tx` - Sender for encoded Opus packets from recording
     /// * `opus_rx` - Receiver for Opus packets to decode and play
     pub fn start(
-        config: AudioConfig,
+        mut config: AudioConfig,
         cap_tx: mpsc::Sender<AudioCaptureEvent>,
         opus_rx: mpsc::Receiver<PlayPacket>,
         play_epoch: Arc<AtomicU64>,
+        wakeword: WakeWordConfig,
     ) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
+        // 原厂 wku 输入固定 16k，播放侧回灌的 AEC 参考也必须重采样到 16k；
+        // 旧回退前端仍按 config.sample_rate（hello 采样率 24k）。
+        if wakeword.enabled {
+            config.sample_rate = 16_000;
+        }
         let echo_ref = EchoReference::new(config.sample_rate);
 
         log::info!(
-            "AudioSystem starting — capture: \"{}\", playback: \"{}\", rate: {}Hz, ch: {}, opus: {}Hz/{}ch, frontend=2mic-beamform+aec+ns+agc",
+            "AudioSystem starting — capture: \"{}\", playback: \"{}\", rate: {}Hz, ch: {}, opus: {}Hz/{}ch, wake_engine={}",
             config.capture_device,
             config.playback_device,
             config.sample_rate,
             config.channels,
             config.opus_sample_rate,
             config.opus_channels,
+            if wakeword.enabled {
+                format!("wku({})", wakeword.wku_capture_device)
+            } else {
+                "legacy-vad".to_string()
+            },
         );
 
         let record_handle = {
             let running = running.clone();
             let config = config.clone();
             let record_ref = echo_ref.clone();
+            let wakeword = wakeword.clone();
             thread::Builder::new()
                 .name("audio-record".into())
                 .spawn(move || {
-                    if let Err(e) = record_thread(&config, cap_tx, &running, record_ref) {
+                    let result = if wakeword.enabled {
+                        record_thread_wku(&config, &wakeword, cap_tx, &running, record_ref)
+                    } else {
+                        record_thread(&config, cap_tx, &running, record_ref)
+                    };
+                    if let Err(e) = result {
                         log::error!("Recording thread error: {}", e);
                     }
                 })?

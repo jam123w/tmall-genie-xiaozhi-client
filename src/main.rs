@@ -1,6 +1,7 @@
 mod activation;
 mod audio;
 mod audio_bridge;
+mod bt;
 mod buttons;
 mod config;
 mod controller;
@@ -15,6 +16,7 @@ mod state_machine;
 mod volume;
 mod wakeword;
 mod wifi_provision;
+mod wku;
 
 use audio_bridge::{AudioBridge, AudioEvent};
 use config::Config;
@@ -23,7 +25,7 @@ use gui_bridge::{GuiBridge, GuiEvent};
 
 use mac_address::get_mac_address;
 use net_link::{NetCommand, NetEvent, NetLink};
-use wakeword::{WakeEvent, WakeWordDetector};
+use wakeword::WakeEvent;
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::mpsc;
@@ -55,6 +57,11 @@ async fn main() -> anyhow::Result<()> {
 
     // 启动先确保状态灯熄灭，避免沿用原厂程序留下/上次异常退出时的亮灯状态。
     led::off();
+
+    // 后台预热原厂 MTK 蓝牙 RPC 客户端，供“打开蓝牙 / 打开蓝牙配对 / 关闭蓝牙”本地指令使用。
+    std::thread::spawn(|| {
+        crate::bt::prewarm();
+    });
 
     // 加载配置（若不存在则根据编译时默认生成并持久化）
     let mut config = Config::load_or_create()?;
@@ -168,18 +175,14 @@ async fn main() -> anyhow::Result<()> {
         net_link.run().await;
     });
 
-    // 语音唤醒：后台监听唤醒引擎，命中后通过 channel 通知主循环
-    let (tx_wake_event, mut rx_wake_event) = mpsc::channel::<WakeEvent>(8);
-    let wake_detector = WakeWordDetector::new(config.wakeword.clone(), tx_wake_event);
-    tokio::spawn(async move {
-        wake_detector.run().await;
-    });
+    // 语音唤醒/本地控制词：原厂 wku 引擎在音频采集线程内回调，通过该 channel 通知主循环
+    let (tx_wake_event, mut rx_wake_event) = mpsc::unbounded_channel::<WakeEvent>();
 
     // 实体音量键线程（/dev/input/event0）
     buttons::start();
 
-    // 启动音频桥（内置音频系统，无需外部进程）
-    let audio_bridge = Arc::new(AudioBridge::start(&config, tx_audio_event)?);
+    // 启动音频桥（内置音频系统 + 原厂 wku 双麦前端，无需外部 KWS 进程）
+    let audio_bridge = Arc::new(AudioBridge::start(&config, tx_audio_event, tx_wake_event.clone())?);
 
     // 初始化控制器
     let mut controller = CoreController::new(
