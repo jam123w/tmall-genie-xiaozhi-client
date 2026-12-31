@@ -135,6 +135,10 @@ impl CoreController {
     /// - “精灵退出 / 精灵暂停 / 关闭”停止播报并回到 Idle；
     /// - “下一首 / 下一个”等原厂生态指令暂不实现，仅记录日志。
     pub async fn handle_wake_event(&mut self, event: WakeEvent) {
+        if crate::buttons::is_mic_muted() {
+            log::info!("Mic muted; ignoring wake/control word: {}", event.phrase);
+            return;
+        }
         match event.pinyin.as_str() {
             "tian mao jing ling" | "ni hao tian mao" | "da kai" => {
                 log::info!(
@@ -643,11 +647,12 @@ impl CoreController {
             }
             AudioEvent::AudioData(data) => {
                 // Idle 时不向云端上传任何音频，避免云端把静音/环境声当成对话。
-                if !self.listening_active || self.should_mute_mic || self.tts_playing || self.rejected_reply {
+                if !self.listening_active || self.should_mute_mic || self.tts_playing || self.rejected_reply || crate::buttons::is_mic_muted() {
                     if self.upload_drop_count % 500 == 0 {
                         log::info!(
-                            "[upload] drop audio: listening={} mute={} tts={} rejected={}",
-                            self.listening_active, self.should_mute_mic, self.tts_playing, self.rejected_reply
+                            "[upload] drop audio: listening={} mute={} tts={} rejected={} mic_muted={}",
+                            self.listening_active, self.should_mute_mic, self.tts_playing, self.rejected_reply,
+                            crate::buttons::is_mic_muted()
                         );
                     }
                     self.upload_drop_count += 1;

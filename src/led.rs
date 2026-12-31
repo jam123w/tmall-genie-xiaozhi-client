@@ -16,9 +16,24 @@ const LED_COLOR_ON: [u8; 3] = [180, 180, 180];
 const LED_COLOR_OFF: [u8; 3] = [0, 0, 0];
 
 static LAST_ON: AtomicBool = AtomicBool::new(false);
+/// 麦克风隐私静音时强制点亮状态灯（与原厂静音指示灯一致）。
+static MIC_MUTED: AtomicBool = AtomicBool::new(false);
+static STATUS_ON: AtomicBool = AtomicBool::new(false);
 
 /// 设置状态灯。失败只记录日志，不影响主流程。
 pub fn set(on: bool) {
+    STATUS_ON.store(on, Ordering::Relaxed);
+    apply();
+}
+
+/// 物理静音键切换时更新静音指示灯。
+pub fn set_mic_muted(muted: bool) {
+    MIC_MUTED.store(muted, Ordering::Relaxed);
+    apply();
+}
+
+fn apply() {
+    let on = STATUS_ON.load(Ordering::Relaxed) || MIC_MUTED.load(Ordering::Relaxed);
     let color = if on { LED_COLOR_ON } else { LED_COLOR_OFF };
     let result = OpenOptions::new()
         .write(true)
