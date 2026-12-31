@@ -2,7 +2,7 @@
 //!
 //! 数据链路：
 //!   ALSA hw:0,1 (48k/4ch) -> 取重复对中的 24k 有效帧 -> 3:2 线性重采样到 16k
-//!   -> [mic0, mic1, 0, playback_ref] 4ch/512 帧 -> wku_shim_feed
+//!   -> [mic0, mic1, playback_ref, playback_ref] 4ch/512 帧 -> wku_shim_feed
 //!   -> cb_wku (唤醒/本地控制词 JSON) / cb_sgp (实时 16k 单声道 SGP PCM，用于云端 ASR 上行)
 //!
 //! 词表为原厂固定 14 词模型，不支持任意自定义唤醒词；已验证“天猫精灵 / 你好天猫”

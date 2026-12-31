@@ -339,7 +339,7 @@ mod wku_alsa {
 /// 优先走原厂 `.asoundrc` 的 `genie_tdm`（dsnoop hw:0,1），以 48kHz/4ch/S16_LE 读取 TDM：
 ///   - 硬件每个 24k 样本重复两次，ch0/ch2 是两路麦克风，ch1/ch3 为无效数据；
 ///   - 取每对重复样本中的第一个得到 24k 有效帧，再 3:2 线性重采样到 16k；
-///   - 每 512 帧（32ms）组成 `[mic0, mic1, 0, playback_ref]` 喂给原厂 wku 引擎；
+///   - 每 512 帧（32ms）组成 `[mic0, mic1, playback_ref, playback_ref]` 喂给原厂 wku 引擎；
 ///   - 唤醒/本地控制词由 cb_wku 回调，实时降噪后的 SGP PCM 由 cb_sgp 回调，
 ///     再经独立编码线程 Opus(16k->24k/20ms) 上传给云端（未唤醒时控制器直接丢弃）。
 pub fn record_thread_wku(
@@ -439,7 +439,10 @@ pub fn record_thread_wku(
                 let m1b = src[s1 + 2] as f32;
                 out[ff * CAP_CH] = (m0a + (m0b - m0a) * frac) as i16;
                 out[ff * CAP_CH + 1] = (m1a + (m1b - m1a) * frac) as i16;
-                out[ff * CAP_CH + 2] = 0;
+                // 原厂 merge 输出布局是 [mic0, mic1, refL, refR]，AEC 参考从第 3 路（ch2）
+                // 开始；之前把参考放在 ch3、ch2 填 0，libace 实际拿不到参考，导致提示音
+                // 原样进入 SGP。这里把参考同时填到 ch2/ch3，匹配立体声参考输入。
+                out[ff * CAP_CH + 2] = ref_buf[ff];
                 out[ff * CAP_CH + 3] = ref_buf[ff];
             }
         }
@@ -453,10 +456,10 @@ pub fn record_thread_wku(
         total_out_frames += OUT_FRAMES as u64;
         for ff in 0..OUT_FRAMES {
             let a = out[ff * CAP_CH] as f64;
-            let r = out[ff * CAP_CH + 3] as f64;
+            let r = out[ff * CAP_CH + 2] as f64;
             acc_mic0 += a * a;
             acc_ref += r * r;
-            let rp = (out[ff * CAP_CH + 3] as i32).abs();
+            let rp = (out[ff * CAP_CH + 2] as i32).abs();
             if rp > acc_ref_peak { acc_ref_peak = rp; }
             acc_n += 1;
         }
