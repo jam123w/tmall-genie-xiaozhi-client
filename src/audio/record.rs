@@ -343,6 +343,57 @@ mod wku_alsa {
 ///   - 每 512 帧（32ms）组成 `[mic0, mic1, playback_ref, playback_ref]` 喂给原厂 wku 引擎；
 ///   - 唤醒/本地控制词由 cb_wku 回调，实时降噪后的 SGP PCM 由 cb_sgp 回调，
 ///     再经独立编码线程 Opus(16k->24k/20ms) 上传给云端（未唤醒时控制器直接丢弃）。
+/// 粗略估计 mic 相对 ref 的延迟（互相关峰值，16k 采样，8x 下采样到 2k，
+/// 搜索 -1s..+1s，分辨率 0.5ms）。正值表示 mic 里的回声比 ref 晚。
+fn estimate_echo_lag(mic: &[i16], reference: &[i16]) -> (i32, f64, f64) {
+    const DS: usize = 16;
+    let n = mic.len().min(reference.len()) / DS;
+    let mut md = Vec::with_capacity(n);
+    let mut rd = Vec::with_capacity(n);
+    for k in 0..n {
+        let mut sm = 0i64;
+        let mut sr = 0i64;
+        for j in 0..DS {
+            sm += mic[k * DS + j] as i64;
+            sr += reference[k * DS + j] as i64;
+        }
+        md.push(sm as f64);
+        rd.push(sr as f64);
+    }
+    let norm = |a: &[f64], b: &[f64], lag: isize| -> f64 {
+        let mut num = 0.0f64;
+        let mut ea = 0.0f64;
+        let mut eb = 0.0f64;
+        let len = a.len() as isize;
+        for i in 0..a.len() {
+            let j = i as isize - lag;
+            if j < 0 || j >= len {
+                continue;
+            }
+            let x = a[i];
+            let y = b[j as usize];
+            num += x * y;
+            ea += x * x;
+            eb += y * y;
+        }
+        if ea <= 1e-9 || eb <= 1e-9 { 0.0 } else { num / (ea.sqrt() * eb.sqrt()) }
+    };
+    // 下采样后采样率 1kHz，搜索 ±1s 共 ±1000 点。
+    let max_lag = 1000isize;
+    let mut best_lag = 0isize;
+    let mut best_corr = f64::NEG_INFINITY;
+    for lag in -max_lag..=max_lag {
+        let c = norm(&md, &rd, lag);
+        if c > best_corr {
+            best_corr = c;
+            best_lag = lag;
+        }
+    }
+    let corr0 = norm(&md, &rd, 0);
+    // lag 的单位是 1k 采样点 -> 转成 16k 采样点。
+    ((best_lag * 16) as i32, best_corr, corr0)
+}
+
 pub fn record_thread_wku(
     _config: &AudioConfig,
     wake_cfg: &crate::wakeword::WakeWordConfig,
@@ -466,6 +517,10 @@ pub fn record_thread_wku(
     let mut acc_ref = 0f64;
     let mut acc_ref_peak = 0i32;
     let mut acc_n = 0u64;
+    // 诊断用：保留最近 2 秒 mic_l / ref（16k），计算互相关峰值延迟。
+    const HIST_LEN: usize = 32_000;
+    let mut hist_mic: Vec<i16> = Vec::with_capacity(HIST_LEN + OUT_FRAMES);
+    let mut hist_ref: Vec<i16> = Vec::with_capacity(HIST_LEN + OUT_FRAMES);
 
     while running.load(Ordering::Relaxed) {
         // 和验证过的 wku_probe 完全一致：阻塞凑满 1536 个 48k 原始帧(32ms)再喂一次，
@@ -532,6 +587,13 @@ pub fn record_thread_wku(
             }
         }
         total_out_frames += OUT_FRAMES as u64;
+        hist_mic.extend_from_slice(&mic_l);
+        hist_ref.extend_from_slice(&ref_buf);
+        if hist_mic.len() > HIST_LEN + OUT_FRAMES {
+            let drop_n = hist_mic.len() - HIST_LEN;
+            hist_mic.drain(..drop_n);
+            hist_ref.drain(..drop_n);
+        }
         for ff in 0..OUT_FRAMES {
             let m = mic_l[ff] as f64;
             let a = out[ff * CAP_CH] as f64;
@@ -556,6 +618,15 @@ pub fn record_thread_wku(
                 acc_ref_peak,
                 total_out_frames
             );
+            if rr > 200.0 && r0 > 200.0 && hist_mic.len() >= 16_000 {
+                let (lag, corr, corr0) = estimate_echo_lag(&hist_mic, &hist_ref);
+                log::info!(
+                    "[aec-lag] best_lag_ms={:.1} corr={:.3} corr0={:.3}",
+                    lag as f32 * 1000.0 / 16_000.0,
+                    corr,
+                    corr0
+                );
+            }
             acc_mic0 = 0.0;
             acc_clean = 0.0;
             acc_ref = 0.0;
