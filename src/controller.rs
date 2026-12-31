@@ -646,11 +646,13 @@ impl CoreController {
                         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
                             log::error!("Failed to send state 3 to GUI: {}", e);
                         }
-                        self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(700));
+                        self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(300));
                         if !self.barge_in_pending && !crate::buttons::is_mic_muted() {
-                            // 等播放缓冲尾音排空 600ms 后再布防本地 VAD，仅缓存预录音频，不向云端开流。
-                            self.followup_arm_at = Some(Instant::now() + Duration::from_millis(600));
-                            log::info!("Continuous dialog: VAD will be armed in 600ms (no cloud upload until speech)");
+                            // 播放尾音排空约 200ms 后布防本地 VAD；冷却期间就开始缓存预录，
+                            // 避免用户紧接着说的话被吃掉开头。仍不向云端开流直到检出说话。
+                            self.preroll.clear();
+                            self.followup_arm_at = Some(Instant::now() + Duration::from_millis(200));
+                            log::info!("Continuous dialog: VAD will be armed in 200ms (preroll buffering starts now)");
                         }
                     } else if state == "sentence_end" {
                         // Server sends sentence_end between sentences while
@@ -789,8 +791,12 @@ impl CoreController {
                     && !self.rejected_reply
                     && !crate::buttons::is_mic_muted()
                 {
-                    if let Some(until) = self.followup_wait_until {
-                        if Instant::now() < until {
+                    if self.followup_wait_until.is_some() || self.followup_arm_at.is_some() {
+                        let active = self
+                            .followup_wait_until
+                            .map(|until| Instant::now() < until)
+                            .unwrap_or(true);
+                        if active {
                             self.preroll.push_back(data);
                             while self.preroll.len() > FOLLOWUP_PREROLL_PACKETS {
                                 self.preroll.pop_front();
@@ -863,7 +869,7 @@ impl CoreController {
                     self.should_mute_mic = false;
                     self.followup_until = None;
                     self.followup_wait_until = Some(now + FOLLOWUP_WAIT_TIMEOUT);
-                    self.preroll.clear();
+                    // 保留冷却期间已经缓存的预录，不在这里清空。
                     self.audio_bridge.set_local_vad(true);
                     log::info!(
                         "Continuous dialog: follow-up VAD armed; waiting for speech (pre-roll={} packets, timeout={}s)",

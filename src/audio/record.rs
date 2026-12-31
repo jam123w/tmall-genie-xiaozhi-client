@@ -7,6 +7,7 @@ use super::audio_system::AudioConfig;
 use super::echo_ref::EchoReference;
 use super::frontend::AudioFrontEnd;
 use super::opus_codec::OpusEncoder;
+use super::echo_supp::SpectralEchoSuppressor;
 use super::speex::{EchoCanceller, Preprocessor};
 use super::AudioCaptureEvent;
 
@@ -454,6 +455,10 @@ pub fn record_thread_wku(
     let mut clean_r = vec![0i16; OUT_FRAMES];
     let mut aec_raw_l = vec![0i16; OUT_FRAMES];
     let mut aec_raw_r = vec![0i16; OUT_FRAMES];
+    let mut supp_l = SpectralEchoSuppressor::new();
+    let mut supp_r = SpectralEchoSuppressor::new();
+    let mut supp_out_l = vec![0i16; OUT_FRAMES];
+    let mut supp_out_r = vec![0i16; OUT_FRAMES];
 
     // 原厂唤醒引擎本身不做回声消除（libwakeup_sync_api 只是消费 4 通道做波束/唤醒/
     // SGP 降噪），原厂 smart_box 是在应用层用 Speex AEC 把播放参考从麦克风里扣掉。
@@ -579,6 +584,8 @@ pub fn record_thread_wku(
             if let Some(pp) = pp_l.as_mut() {
                 pp.process(&mut clean_l);
             }
+            supp_l.process(&clean_l, &ref_buf, &mut supp_out_l);
+            clean_l.copy_from_slice(&supp_out_l);
         } else {
             clean_l.copy_from_slice(&mic_l);
             aec_raw_l.copy_from_slice(&mic_l);
@@ -589,6 +596,8 @@ pub fn record_thread_wku(
             if let Some(pp) = pp_r.as_mut() {
                 pp.process(&mut clean_r);
             }
+            supp_r.process(&clean_r, &ref_buf, &mut supp_out_r);
+            clean_r.copy_from_slice(&supp_out_r);
         } else {
             clean_r.copy_from_slice(&mic_r);
             aec_raw_r.copy_from_slice(&mic_r);
