@@ -156,12 +156,15 @@ impl Preprocessor {
     /// Attach an echo canceller to the preprocessor so it performs residual
     /// echo suppression in addition to the linear AEC output.
     pub fn set_echo_canceller(&mut self, echo: &EchoCanceller) {
-        let mut ptr = echo.state as *mut c_void;
+        // SpeexDSP expects the `SpeexEchoState*` value itself for SET_ECHO_STATE
+        // (the ctl handler assigns `st->echo_state = (SpeexEchoState*)ptr`),
+        // not a pointer to a local pointer variable.
+        let ptr = echo.state as *mut c_void;
         unsafe {
             speex_preprocess_ctl(
                 self.state,
                 SPEEX_PREPROCESS_SET_ECHO_STATE,
-                &mut ptr as *mut *mut c_void as *mut c_void,
+                ptr,
             );
         }
     }
