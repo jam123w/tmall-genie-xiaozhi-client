@@ -7,6 +7,7 @@ use super::audio_system::AudioConfig;
 use super::echo_ref::EchoReference;
 use super::frontend::AudioFrontEnd;
 use super::opus_codec::OpusEncoder;
+use super::speex::{EchoCanceller, Preprocessor};
 use super::AudioCaptureEvent;
 
 /// Lightweight energy VAD used only by the legacy fallback wake gate when
@@ -394,17 +395,74 @@ pub fn record_thread_wku(
     let mut raw_buf = vec![0i16; RAW_FRAMES * CAP_CH];
     let mut out = vec![0i16; OUT_FRAMES * CAP_CH];
     let mut ref_buf = vec![0i16; OUT_FRAMES];
+    let mut mic_l = vec![0i16; OUT_FRAMES];
+    let mut mic_r = vec![0i16; OUT_FRAMES];
+    let mut clean_l = vec![0i16; OUT_FRAMES];
+    let mut clean_r = vec![0i16; OUT_FRAMES];
+
+    // 原厂唤醒引擎本身不做回声消除（libwakeup_sync_api 只是消费 4 通道做波束/唤醒/
+    // SGP 降噪），原厂 smart_box 是在应用层用 Speex AEC 把播放参考从麦克风里扣掉。
+    // 这里照同样做法：每路麦克风各跑一个 16k/512 帧的 Speex AEC（200ms 尾长），
+    // 再用带 residual-echo suppression 的 Speex 预处理把残留提示音压下去，最后才喂
+    // 给 wku。这样唤醒提示音“我在，你说”既不会进 SGP 触发误识别，也不会挡住用户
+    // 紧接着说的“查询天气”。
+    let mut aec_l = match EchoCanceller::new(OUT_FRAMES, 16_000, 200) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            log::warn!("WKU Speex AEC(L) 初始化失败，将不过滤回声: {}", e);
+            None
+        }
+    };
+    let mut aec_r = match EchoCanceller::new(OUT_FRAMES, 16_000, 200) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            log::warn!("WKU Speex AEC(R) 初始化失败，将不过滤回声: {}", e);
+            None
+        }
+    };
+    let mut pp_l = aec_l.as_ref().and_then(|a| {
+        match Preprocessor::new(OUT_FRAMES, 16_000) {
+            Ok(mut p) => {
+                p.set_denoise(true);
+                p.set_noise_suppress(-20);
+                p.set_agc(false);
+                p.set_echo_canceller(a);
+                Some(p)
+            }
+            Err(e) => {
+                log::warn!("WKU Speex 残响抑制(L) 初始化失败: {}", e);
+                None
+            }
+        }
+    });
+    let mut pp_r = aec_r.as_ref().and_then(|a| {
+        match Preprocessor::new(OUT_FRAMES, 16_000) {
+            Ok(mut p) => {
+                p.set_denoise(true);
+                p.set_noise_suppress(-20);
+                p.set_agc(false);
+                p.set_echo_canceller(a);
+                Some(p)
+            }
+            Err(e) => {
+                log::warn!("WKU Speex 残响抑制(R) 初始化失败: {}", e);
+                None
+            }
+        }
+    });
 
     log::info!(
-        "WKU 采集已启动: device={} 严格每{}帧喂入 -> 24k->16k / 512帧 (ref=playback)",
+        "WKU 采集已启动: device={} 严格每{}帧喂入 -> 24k->16k / 512帧 (Speex AEC={}, ref=playback)",
         capture.device,
-        RAW_FRAMES
+        RAW_FRAMES,
+        if aec_l.is_some() && aec_r.is_some() { "2mic/200ms" } else { "off" }
     );
 
     let mut total_out_frames: u64 = 0;
     let mut feed_errors: u64 = 0;
     let mut last_diag = std::time::Instant::now();
     let mut acc_mic0 = 0f64;
+    let mut acc_clean = 0f64;
     let mut acc_ref = 0f64;
     let mut acc_ref_peak = 0i32;
     let mut acc_n = 0u64;
@@ -437,14 +495,34 @@ pub fn record_thread_wku(
                 let m0b = src[s1] as f32;
                 let m1a = src[s0 + 2] as f32;
                 let m1b = src[s1 + 2] as f32;
-                out[ff * CAP_CH] = (m0a + (m0b - m0a) * frac) as i16;
-                out[ff * CAP_CH + 1] = (m1a + (m1b - m1a) * frac) as i16;
-                // 原厂 merge 输出布局是 [mic0, mic1, refL, refR]，AEC 参考从第 3 路（ch2）
-                // 开始；之前把参考放在 ch3、ch2 填 0，libace 实际拿不到参考，导致提示音
-                // 原样进入 SGP。这里把参考同时填到 ch2/ch3，匹配立体声参考输入。
-                out[ff * CAP_CH + 2] = ref_buf[ff];
-                out[ff * CAP_CH + 3] = ref_buf[ff];
+                mic_l[ff] = (m0a + (m0b - m0a) * frac) as i16;
+                mic_r[ff] = (m1a + (m1b - m1a) * frac) as i16;
             }
+        }
+        // 先做真正的声学回声消除：用调度后的播放参考把两路麦克风里的提示音扣掉。
+        if let Some(aec) = aec_l.as_mut() {
+            aec.process(&mic_l, &ref_buf, &mut clean_l);
+            if let Some(pp) = pp_l.as_mut() {
+                pp.process(&mut clean_l);
+            }
+        } else {
+            clean_l.copy_from_slice(&mic_l);
+        }
+        if let Some(aec) = aec_r.as_mut() {
+            aec.process(&mic_r, &ref_buf, &mut clean_r);
+            if let Some(pp) = pp_r.as_mut() {
+                pp.process(&mut clean_r);
+            }
+        } else {
+            clean_r.copy_from_slice(&mic_r);
+        }
+        for ff in 0..OUT_FRAMES {
+            // 原厂 merge 输出布局是 [mic0, mic1, refL, refR]；这里 ch0/ch1 用 AEC 后的
+            // 干净双麦，ch2/ch3 仍带参考以保持 4ch 输入布局。
+            out[ff * CAP_CH] = clean_l[ff];
+            out[ff * CAP_CH + 1] = clean_r[ff];
+            out[ff * CAP_CH + 2] = ref_buf[ff];
+            out[ff * CAP_CH + 3] = ref_buf[ff];
         }
         let rc = crate::wku::feed(&out);
         if rc != 0 {
@@ -455,26 +533,31 @@ pub fn record_thread_wku(
         }
         total_out_frames += OUT_FRAMES as u64;
         for ff in 0..OUT_FRAMES {
+            let m = mic_l[ff] as f64;
             let a = out[ff * CAP_CH] as f64;
-            let r = out[ff * CAP_CH + 2] as f64;
-            acc_mic0 += a * a;
+            let r = ref_buf[ff] as f64;
+            acc_mic0 += m * m;
+            acc_clean += a * a;
             acc_ref += r * r;
-            let rp = (out[ff * CAP_CH + 2] as i32).abs();
+            let rp = (ref_buf[ff] as i32).abs();
             if rp > acc_ref_peak { acc_ref_peak = rp; }
             acc_n += 1;
         }
         if last_diag.elapsed() >= std::time::Duration::from_secs(1) && acc_n > 0 {
             last_diag = std::time::Instant::now();
             let r0 = (acc_mic0 / acc_n as f64).sqrt();
+            let ra = (acc_clean / acc_n as f64).sqrt();
             let rr = (acc_ref / acc_n as f64).sqrt();
             log::info!(
-                "[wku-feed] mic0_rms={:.0} ref_rms={:.0} ref_peak={} out_frames={}",
+                "[wku-feed] mic0_rms={:.0} aec_rms={:.0} ref_rms={:.0} ref_peak={} out_frames={}",
                 r0,
+                ra,
                 rr,
                 acc_ref_peak,
                 total_out_frames
             );
             acc_mic0 = 0.0;
+            acc_clean = 0.0;
             acc_ref = 0.0;
             acc_ref_peak = 0;
             acc_n = 0;

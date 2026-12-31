@@ -26,7 +26,8 @@ pub struct SpeexResamplerState {
 const SPEEX_PREPROCESS_SET_DENOISE: c_int = 0;
 const SPEEX_PREPROCESS_SET_AGC: c_int = 2;
 const SPEEX_PREPROCESS_SET_AGC_LEVEL: c_int = 6;
-const SPEEX_PREPROCESS_SET_NOISE_SUPPRESS: c_int = 8;
+const SPEEX_PREPROCESS_SET_NOISE_SUPPRESS: c_int = 18;
+const SPEEX_PREPROCESS_SET_ECHO_STATE: c_int = 24;
 
 // Echo canceller request constants (speex/speex_echo.h)
 const SPEEX_ECHO_SET_SAMPLING_RATE: c_int = 24;
@@ -148,6 +149,19 @@ impl Preprocessor {
                 self.state,
                 SPEEX_PREPROCESS_SET_AGC_LEVEL,
                 &mut val as *mut f32 as *mut c_void,
+            );
+        }
+    }
+
+    /// Attach an echo canceller to the preprocessor so it performs residual
+    /// echo suppression in addition to the linear AEC output.
+    pub fn set_echo_canceller(&mut self, echo: &EchoCanceller) {
+        let mut ptr = echo.state as *mut c_void;
+        unsafe {
+            speex_preprocess_ctl(
+                self.state,
+                SPEEX_PREPROCESS_SET_ECHO_STATE,
+                &mut ptr as *mut *mut c_void as *mut c_void,
             );
         }
     }
