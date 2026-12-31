@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ALI_PWM_PATH: &str = "/sys/devices/platform/soc/11008000.pwm/ali_pwm";
 /// 唤醒/聆听时的灯色（三通道同值，RGB 顺序不影响观感）。
 const LED_COLOR_ON: [u8; 3] = [180, 180, 180];
+/// 麦克风静音时的指示灯颜色（红）。
+const LED_COLOR_MUTE: [u8; 3] = [255, 0, 0];
 const LED_COLOR_OFF: [u8; 3] = [0, 0, 0];
 
 static LAST_ON: AtomicBool = AtomicBool::new(false);
@@ -33,8 +35,15 @@ pub fn set_mic_muted(muted: bool) {
 }
 
 fn apply() {
-    let on = STATUS_ON.load(Ordering::Relaxed) || MIC_MUTED.load(Ordering::Relaxed);
-    let color = if on { LED_COLOR_ON } else { LED_COLOR_OFF };
+    let muted = MIC_MUTED.load(Ordering::Relaxed);
+    let on = STATUS_ON.load(Ordering::Relaxed) || muted;
+    let color = if muted {
+        LED_COLOR_MUTE
+    } else if STATUS_ON.load(Ordering::Relaxed) {
+        LED_COLOR_ON
+    } else {
+        LED_COLOR_OFF
+    };
     let result = OpenOptions::new()
         .write(true)
         .open(ALI_PWM_PATH)
@@ -44,7 +53,10 @@ fn apply() {
     match result {
         Ok(()) => {
             if changed {
-                log::info!("Status LED -> {}", if on { "on" } else { "off" });
+                log::info!(
+                    "Status LED -> {}",
+                    if muted { "red (mic muted)" } else if on { "on" } else { "off" }
+                );
             }
         }
         Err(e) => {
