@@ -260,103 +260,95 @@ pub fn record_thread_wku(
     }
 
     let io = pcm.io_i16()?;
-    let read_frames = (params.period_size as usize).clamp(256, 4096);
-    let mut read_buf = vec![0i16; read_frames * CAP_CH];
-    let mut stage: Vec<i16> = Vec::with_capacity(RAW_FRAMES * CAP_CH * 2);
+    let mut raw_buf = vec![0i16; RAW_FRAMES * CAP_CH];
     let mut out = vec![0i16; OUT_FRAMES * CAP_CH];
     let mut ref_buf = vec![0i16; OUT_FRAMES];
 
     log::info!(
-        "WKU 采集已启动: device={} rate={} ch={} period={} read_frames={} -> 24k->16k / 512帧喂入 (ref=playback)",
+        "WKU 采集已启动: device={} rate={} ch={} period={} 严格每{}帧喂入 -> 24k->16k / 512帧 (ref=playback)",
         wake_cfg.wku_capture_device,
         params.sample_rate,
         params.channels,
         params.period_size,
-        read_frames
+        RAW_FRAMES
     );
 
     let mut total_out_frames: u64 = 0;
     let mut feed_errors: u64 = 0;
-    let mut diag_tick: u64 = 0;
     let mut last_diag = std::time::Instant::now();
     let mut acc_mic0 = 0f64;
     let mut acc_ref = 0f64;
     let mut acc_n = 0u64;
 
     while running.load(Ordering::Relaxed) {
-        match io.readi(&mut read_buf) {
-            Ok(n) if n > 0 => {
-                let n = n.min(read_frames);
-                stage.extend_from_slice(&read_buf[..n * CAP_CH]);
-
-                while stage.len() >= RAW_FRAMES * CAP_CH {
-                    // 每 32ms 消费一帧播放参考（16kHz 单声道）
-                    echo_ref.read(&mut ref_buf);
-                    {
-                        let src = &stage[..RAW_FRAMES * CAP_CH];
-                        let uniq = RAW_FRAMES / 2; // 768 个 24k 唯一帧
-                        for ff in 0..OUT_FRAMES {
-                            let pos = ff as f64 * 1.5; // 24k -> 16k
-                            let mut i0 = pos as usize;
-                            let frac = (pos - i0 as f64) as f32;
-                            let mut i1 = i0 + 1;
-                            if i0 >= uniq {
-                                i0 = uniq - 1;
-                            }
-                            if i1 >= uniq {
-                                i1 = uniq - 1;
-                            }
-                            let s0 = (i0 * 2) * CAP_CH;
-                            let s1 = (i1 * 2) * CAP_CH;
-                            let m0a = src[s0] as f32;
-                            let m0b = src[s1] as f32;
-                            let m1a = src[s0 + 2] as f32;
-                            let m1b = src[s1 + 2] as f32;
-                            out[ff * CAP_CH] = (m0a + (m0b - m0a) * frac) as i16;
-                            out[ff * CAP_CH + 1] = (m1a + (m1b - m1a) * frac) as i16;
-                            out[ff * CAP_CH + 2] = 0;
-                            out[ff * CAP_CH + 3] = ref_buf[ff];
-                        }
+        // 和验证过的 wku_probe 完全一致：阻塞凑满 1536 个 48k 原始帧(32ms)再喂一次，
+        // 不再按 1024 周期拆成 21ms/43ms 抖动，否则 libace 的降噪/波束状态会失锁。
+        let mut got = 0usize;
+        let mut read_err = false;
+        while got < RAW_FRAMES && running.load(Ordering::Relaxed) {
+            match io.readi(&mut raw_buf[got * CAP_CH..RAW_FRAMES * CAP_CH]) {
+                Ok(n) if n > 0 => got += n.min(RAW_FRAMES - got),
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("WKU ALSA 采集错误: {}，尝试恢复...", e);
+                    if let Err(e2) = pcm.prepare() {
+                        log::error!("WKU ALSA 恢复失败: {}", e2);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                    let rc = crate::wku::feed(&out);
-                    if rc != 0 {
-                        feed_errors += 1;
-                        if feed_errors <= 5 || feed_errors % 200 == 0 {
-                            log::warn!("wku_feed 返回 {} (累计 {})", rc, feed_errors);
-                        }
-                    }
-                    total_out_frames += OUT_FRAMES as u64;
-                    diag_tick += 1;
-                    stage.drain(..RAW_FRAMES * CAP_CH);
-                    for ff in 0..OUT_FRAMES {
-                        let a = out[ff * CAP_CH] as f64;
-                        let r = out[ff * CAP_CH + 3] as f64;
-                        acc_mic0 += a * a;
-                        acc_ref += r * r;
-                        acc_n += 1;
-                    }
-                    if last_diag.elapsed() >= std::time::Duration::from_secs(2) && acc_n > 0 {
-                        last_diag = std::time::Instant::now();
-                        let r0 = (acc_mic0 / acc_n as f64).sqrt();
-                        let rr = (acc_ref / acc_n as f64).sqrt();
-                        log::info!("[wku-feed] mic0_rms={:.0} ref_rms={:.0} out_frames={}", r0, rr, total_out_frames);
-                        acc_mic0 = 0.0;
-                        acc_ref = 0.0;
-                        acc_n = 0;
-                    }
+                    read_err = true;
+                    break;
                 }
             }
-            Ok(_) => {}
-            Err(e) => {
-                log::warn!("WKU ALSA 采集错误: {}，尝试恢复...", e);
-                if let Err(e2) = pcm.prepare() {
-                    log::error!("WKU ALSA 恢复失败: {}", e2);
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    if !running.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
+        }
+        if read_err || got < RAW_FRAMES {
+            continue;
+        }
+        echo_ref.read(&mut ref_buf);
+        {
+            let src = &raw_buf[..RAW_FRAMES * CAP_CH];
+            let uniq = RAW_FRAMES / 2; // 768 个 24k 唯一帧
+            for ff in 0..OUT_FRAMES {
+                let pos = ff as f64 * 1.5; // 24k -> 16k
+                let mut i0 = pos as usize;
+                let frac = (pos - i0 as f64) as f32;
+                let mut i1 = i0 + 1;
+                if i0 >= uniq { i0 = uniq - 1; }
+                if i1 >= uniq { i1 = uniq - 1; }
+                let s0 = (i0 * 2) * CAP_CH;
+                let s1 = (i1 * 2) * CAP_CH;
+                let m0a = src[s0] as f32;
+                let m0b = src[s1] as f32;
+                let m1a = src[s0 + 2] as f32;
+                let m1b = src[s1 + 2] as f32;
+                out[ff * CAP_CH] = (m0a + (m0b - m0a) * frac) as i16;
+                out[ff * CAP_CH + 1] = (m1a + (m1b - m1a) * frac) as i16;
+                out[ff * CAP_CH + 2] = 0;
+                out[ff * CAP_CH + 3] = ref_buf[ff];
             }
+        }
+        let rc = crate::wku::feed(&out);
+        if rc != 0 {
+            feed_errors += 1;
+            if feed_errors <= 5 || feed_errors % 200 == 0 {
+                log::warn!("wku_feed 返回 {} (累计 {})", rc, feed_errors);
+            }
+        }
+        total_out_frames += OUT_FRAMES as u64;
+        for ff in 0..OUT_FRAMES {
+            let a = out[ff * CAP_CH] as f64;
+            let r = out[ff * CAP_CH + 3] as f64;
+            acc_mic0 += a * a;
+            acc_ref += r * r;
+            acc_n += 1;
+        }
+        if last_diag.elapsed() >= std::time::Duration::from_secs(2) && acc_n > 0 {
+            last_diag = std::time::Instant::now();
+            let r0 = (acc_mic0 / acc_n as f64).sqrt();
+            let rr = (acc_ref / acc_n as f64).sqrt();
+            log::info!("[wku-feed] mic0_rms={:.0} ref_rms={:.0} out_frames={}", r0, rr, total_out_frames);
+            acc_mic0 = 0.0;
+            acc_ref = 0.0;
+            acc_n = 0;
         }
     }
 
