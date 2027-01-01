@@ -3,7 +3,7 @@ use crate::wakeword::WakeEvent;
 use tokio::sync::mpsc;
 use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, PlayPacket, PlayPayload};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 /// 本地唤醒提示音（48kHz / 立体声 / s16le PCM）：
 /// 每次唤醒在“我在，你说”和“你好主人”两句之间轮流切换。
@@ -529,60 +529,87 @@ impl AudioBridge {
         );
         tokio::spawn(async move {
             let temp_path = music_temp_path(epoch);
+            let mut file = match tokio::fs::File::create(&temp_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    music_active_async.store(false, Ordering::SeqCst);
+                    log::error!(
+                        "Create music temp file failed: {} err={}",
+                        temp_path.display(),
+                        e
+                    );
+                    return;
+                }
+            };
+            log::info!(
+                "Music prebuffer started: title=\"{}\" temp={}",
+                request.title,
+                temp_path.display()
+            );
+            let shared: Arc<(Mutex<MusicDownloadState>, Condvar)> =
+                Arc::new((Mutex::new(MusicDownloadState::default()), Condvar::new()));
+            let shared_decode = shared.clone();
+            let title = request.title.clone();
+            let music_active_thread = music_active.clone();
+            let decode_path = temp_path.clone();
+            let play_epoch_thread = play_epoch.clone();
+            // 先把解码线程拉起来，它从 GrowingFile 边等边读；下载写入第一块数据后
+            // 立刻开始解码播放，不再整首下完才出声。
+            let spawn_res = std::thread::Builder::new()
+                .name("music-decode".into())
+                .spawn(move || {
+                    match decode_mp3_file_and_stream(
+                        &decode_path,
+                        epoch,
+                        play_tx,
+                        play_epoch_thread,
+                        shared_decode,
+                    ) {
+                        Ok(()) => log::info!(
+                            "Music playback finished: title=\"{}\"",
+                            title
+                        ),
+                        Err(e) => log::error!(
+                            "Music playback failed: title=\"{}\" err={:#}",
+                            title,
+                            e
+                        ),
+                    }
+                    let _ = std::fs::remove_file(&decode_path);
+                    music_active_thread.store(false, Ordering::SeqCst);
+                });
+            if let Err(e) = spawn_res {
+                drop(file);
+                let _ = std::fs::remove_file(&temp_path);
+                music_active_async.store(false, Ordering::SeqCst);
+                log::error!("Failed to spawn music decode thread: {}", e);
+                return;
+            }
             let download_result = download_music_to_file(
                 &request.url,
-                &temp_path,
+                file,
                 epoch,
                 play_epoch.clone(),
+                shared.clone(),
             )
             .await;
             match download_result {
-                Ok(bytes) => {
+                Ok(total) => {
+                    finish_music_download(&shared, None);
                     log::info!(
-                        "Music downloaded: title=\"{}\" bytes={} temp={}",
+                        "Music download complete: title=\"{}\" bytes={}",
                         request.title,
-                        bytes,
-                        temp_path.display()
+                        total
                     );
-                    let title = request.title.clone();
-                    let music_active_thread = music_active.clone();
-                    let decode_path = temp_path.clone();
-                    let spawn_res = std::thread::Builder::new()
-                        .name("music-decode".into())
-                        .spawn(move || {
-                            match decode_mp3_file_and_stream(
-                                &decode_path,
-                                epoch,
-                                play_tx,
-                                play_epoch,
-                            ) {
-                                Ok(()) => log::info!(
-                                    "Music playback finished: title=\"{}\"",
-                                    title
-                                ),
-                                Err(e) => log::error!(
-                                    "Music playback failed: title=\"{}\" err={:#}",
-                                    title,
-                                    e
-                                ),
-                            }
-                            let _ = std::fs::remove_file(&decode_path);
-                            music_active_thread.store(false, Ordering::SeqCst);
-                        });
-                    if let Err(e) = spawn_res {
-                        let _ = std::fs::remove_file(&temp_path);
-                        music_active_async.store(false, Ordering::SeqCst);
-                        log::error!("Failed to spawn music decode thread: {}", e);
-                    }
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&temp_path);
-                    music_active_async.store(false, Ordering::SeqCst);
+                    let err_text = format!("{:#}", e);
+                    finish_music_download(&shared, Some(err_text.clone()));
                     log::error!(
-                        "Music download failed: title=\"{}\" url={} err={:#}",
+                        "Music download failed: title=\"{}\" url={} err={}",
                         request.title,
                         request.url,
-                        e
+                        err_text
                     );
                 }
             }
@@ -623,13 +650,131 @@ fn cleanup_stale_music_temps() {
     }
 }
 
-/// 把音乐流式下载到磁盘临时文件，避免 320kbps 整首 10MB+ MP3 同时驻留
-/// 内存（响应体 + Vec 复制）触发设备 lowmemorykiller 杀掉进程。
-async fn download_music_to_file(
-    url: &str,
-    path: &std::path::Path,
+#[derive(Default)]
+struct MusicDownloadState {
+    downloaded: u64,
+    done: bool,
+    error: Option<String>,
+}
+
+/// 边下载边解码用的“增长中的文件”：解码线程读到这里时，如果数据还没写入，
+/// 阻塞等待下载线程 condvar 通知；下载完成/失败后自然返回 EOF 或错误。
+struct GrowingFile {
+    file: std::fs::File,
+    pos: u64,
+    state: Arc<(Mutex<MusicDownloadState>, Condvar)>,
     epoch: u64,
     play_epoch: Arc<AtomicU64>,
+}
+
+impl std::io::Read for GrowingFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        let to_read: usize;
+        loop {
+            if self.play_epoch.load(Ordering::SeqCst) != self.epoch {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "music superseded",
+                ));
+            }
+            let available = st.downloaded.saturating_sub(self.pos);
+            if available >= buf.len() as u64 {
+                to_read = buf.len();
+                break;
+            }
+            if st.done {
+                if let Some(err) = &st.error {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        err.clone(),
+                    ));
+                }
+                if available == 0 {
+                    return Ok(0);
+                }
+                // 下载已结束：把剩余尾巴一次性交给 symphonia，哪怕不足整块。
+                to_read = available as usize;
+                break;
+            }
+            let (guard, _) = cv
+                .wait_timeout(st, std::time::Duration::from_millis(500))
+                .map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("music wait failed: {}", e),
+                    )
+                })?;
+            st = guard;
+        }
+        drop(st);
+        use std::io::{Read, Seek, SeekFrom};
+        let mut filled = 0usize;
+        while filled < to_read {
+            self.file.seek(SeekFrom::Start(self.pos + filled as u64))?;
+            let n = self.file.read(&mut buf[filled..to_read])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "music temp file short read",
+            ));
+        }
+        self.pos += filled as u64;
+        Ok(filled)
+    }
+}
+
+impl std::io::Seek for GrowingFile {
+    fn seek(&mut self, style: std::io::SeekFrom) -> std::io::Result<u64> {
+        let (lock, _) = &*self.state;
+        let downloaded = lock.lock().unwrap().downloaded;
+        let new_pos: i128 = match style {
+            std::io::SeekFrom::Start(pos) => {
+                self.pos = pos;
+                return Ok(pos);
+            }
+            std::io::SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            std::io::SeekFrom::End(delta) => downloaded as i128 + delta as i128,
+        };
+        if new_pos < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "negative seek in music stream",
+            ));
+        }
+        self.pos = new_pos as u64;
+        Ok(self.pos)
+    }
+}
+
+fn finish_music_download(shared: &Arc<(Mutex<MusicDownloadState>, Condvar)>, error: Option<String>) {
+    let (lock, cv) = &**shared;
+    let mut st = lock.lock().unwrap();
+    st.done = true;
+    if let Some(err) = error {
+        st.error = Some(err);
+    }
+    cv.notify_all();
+}
+
+/// 把音乐流式下载到磁盘临时文件，每写入一块就唤醒解码线程边下边播；
+/// 这样既不会把 320kbps 整首 10MB+ MP3 同时驻留内存触发 lowmemorykiller，
+/// 也不用等整首下载完才出声。
+async fn download_music_to_file(
+    url: &str,
+    mut file: tokio::fs::File,
+    epoch: u64,
+    play_epoch: Arc<AtomicU64>,
+    shared: Arc<(Mutex<MusicDownloadState>, Condvar)>,
 ) -> anyhow::Result<u64> {
     use tokio::io::AsyncWriteExt;
 
@@ -665,9 +810,6 @@ async fn download_music_to_file(
             anyhow::bail!("Music file too large: {} bytes", len);
         }
     }
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .map_err(|e| anyhow::anyhow!("create music temp file {}: {}", path.display(), e))?;
     let mut total: usize = 0;
     let mut last_progress: usize = 0;
     while let Some(chunk) = resp.chunk().await? {
@@ -679,6 +821,12 @@ async fn download_music_to_file(
             anyhow::bail!("Music file too large: {} bytes", total);
         }
         file.write_all(&chunk).await?;
+        {
+            let (lock, cv) = &*shared;
+            let mut st = lock.lock().unwrap();
+            st.downloaded = total as u64;
+            cv.notify_all();
+        }
         if total - last_progress >= 2 * 1024 * 1024 {
             last_progress = total;
             log::info!("Music download progress: {} bytes", total);
@@ -696,6 +844,7 @@ fn decode_mp3_file_and_stream(
     epoch: u64,
     play_tx: mpsc::Sender<PlayPacket>,
     play_epoch: Arc<AtomicU64>,
+    shared: Arc<(Mutex<MusicDownloadState>, Condvar)>,
 ) -> anyhow::Result<()> {
     use symphonia::core::audio::{SampleBuffer, Signal};
     use symphonia::core::codecs::DecoderOptions;
@@ -707,7 +856,14 @@ fn decode_mp3_file_and_stream(
 
     let file = std::fs::File::open(path)
         .map_err(|e| anyhow::anyhow!("open music temp file {}: {}", path.display(), e))?;
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let growing = GrowingFile {
+        file,
+        pos: 0,
+        state: shared,
+        epoch,
+        play_epoch: play_epoch.clone(),
+    };
+    let mss = MediaSourceStream::new(Box::new(growing), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     hint.with_extension("mp3");
     let probed = symphonia::default::get_probe()
@@ -780,6 +936,14 @@ fn decode_mp3_file_and_stream(
                 {
                     log::warn!("Music playback queue closed; stopping decode");
                     break;
+                }
+                if packets == 1 {
+                    log::info!(
+                        "Music playback started (first audio packet sent, epoch={}, rate={}, ch={})",
+                        epoch,
+                        sample_rate,
+                        channels
+                    );
                 }
             }
             Err(SymphoniaError::DecodeError(e)) => {
