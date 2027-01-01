@@ -113,10 +113,16 @@ impl EchoReference {
         append_samples(&mut buf, mono);
     }
 
-    /// 向当前连续播放段追加参考样本，并用本包的实际到期时刻重新校准整条时间线。
-    /// ALSA 只有 60ms 左右包周期，网络抖动/欠载会让旧的一次性锚点逐渐漂移；
-    /// 每包校准可把参考始终对齐到扬声器真实播放时刻。
+    /// 向当前连续播放段追加参考样本。
+    ///
+    /// 同一次连续播放内**不再用每包墙钟反复校准时间线**：ALSA `pcm.delay()`
+    /// 本身有 1~3ms 抖动，之前按包做 EMA 重锚会把参考波形不断重采样/跳变，
+    /// 导致 AEC 自适应滤波器无法稳定收敛（实测麦克风/参考互相关延迟在
+    /// 12.75ms / 15.0ms 之间频繁跳变）。这里只做一次锚定，之后严格按样本
+    /// 计数推进；只有当检测到明显偏移（欠载、重新缓冲等 >6ms 的真实不连续）
+    /// 才丢弃旧参考并重新锚定到新的播放起点。
     pub fn append_at(&self, due: Instant, mono: &[i16]) {
+        const REANCHOR_THRESHOLD_SAMPLES: f64 = 96.0; // 6ms @16k
         if mono.is_empty() {
             return;
         }
@@ -124,18 +130,26 @@ impl EchoReference {
             Ok(b) => b,
             Err(_) => return,
         };
-        if let Some(current) = buf.run_cap_start {
-            if let Some(cap_due) = buf.cap_pos_at(due) {
-                let stream_offset = buf.next_index as f64;
-                let target = cap_due - stream_offset;
-                let diff = target - current;
-                // 0.25 EMA + ±15ms 限幅：吸收捕获线程唤醒抖动，同时能跟上欠载造成的偏移。
-                let step = (diff * 0.25).clamp(-240.0, 240.0);
-                buf.run_cap_start = Some(current + step);
+        if let Some(cap_due) = buf.cap_pos_at(due) {
+            let stream_offset = buf.next_index as f64;
+            let target = cap_due - stream_offset;
+            match buf.run_cap_start {
+                Some(current) if (target - current).abs() <= REANCHOR_THRESHOLD_SAMPLES => {
+                    // 正常的小抖动直接忽略，保持参考时间线连续。
+                }
+                Some(current) => {
+                    log::info!(
+                        "[echo-ref] 参考时间线检测到不连续，重新锚定: diff={:.1}ms",
+                        (target - current) * 1000.0 / buf.rate as f64
+                    );
+                    buf.samples.clear();
+                    buf.base_index = buf.next_index;
+                    buf.run_cap_start = Some(target);
+                }
+                None => {
+                    buf.run_cap_start = Some(target);
+                }
             }
-        } else if let Some(cap_due) = buf.cap_pos_at(due) {
-            buf.run_cap_start = Some(cap_due - buf.next_index as f64);
-            buf.pending_due = None;
         }
         append_samples(&mut buf, mono);
     }

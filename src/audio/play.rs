@@ -107,6 +107,9 @@ pub fn play_thread(
                         // short writes and XRUN recovery without losing frames.
                         let mut frames_written = 0;
                         let mut retry_count = 0u32;
+                        // XRUN 触发 pcm.prepare() 会清空 ALSA 已排队但未播放的帧；
+                        // 这些帧不能继续进入 AEC 参考，只推送恢复后真正写入的部分。
+                        let mut ref_from_frame = 0usize;
 
                         while frames_written < total_frames {
                             let offset = frames_written * actual_channels as usize;
@@ -125,8 +128,12 @@ pub fn play_thread(
                                             "Failed to recover PCM playback: {}",
                                             e2
                                         );
+                                        ref_from_frame = frames_written;
                                         break;
                                     }
+                                    // prepare 已清空播放队列，旧参考时间线同步作废。
+                                    reference_tap.reset();
+                                    ref_from_frame = frames_written;
 
                                     // 熔断器：底层持续跟不上写入速度时，丢弃剩余帧防止死循环
                                     if retry_count >= 3 {
@@ -144,17 +151,19 @@ pub fn play_thread(
                         // snd_pcm_delay() to account for the queued playback buffer.
                         // Pushing at decode time put the reference ~170ms ahead of
                         // the actual speaker output, so libace AEC could not cancel it.
-                        if frames_written > 0 {
+                        if frames_written > ref_from_frame {
                             let delay_frames = pcm.delay().unwrap_or(0).max(0) as usize;
-                            let ahead_frames = delay_frames.saturating_sub(frames_written);
-                            let written_samples = frames_written * actual_channels as usize;
+                            let ahead_frames = delay_frames.saturating_sub(frames_written - ref_from_frame);
+                            let played_frames = frames_written - ref_from_frame;
+                            let from_sample = ref_from_frame * actual_channels as usize;
+                            let to_sample = frames_written * actual_channels as usize;
                             reference_tap.push_interleaved(
-                                &pcm_data[..written_samples],
+                                &pcm_data[from_sample..to_sample],
                                 actual_channels,
                                 ahead_frames,
                             );
                             ref_packets += 1;
-                            ref_frames += frames_written as u64;
+                            ref_frames += played_frames as u64;
                             if ref_packets == 1 || ref_packets % 50 == 0 {
                                 log::info!(
                                     "[play] ref tap packets={} pcm_frames={} delay_frames={}",
