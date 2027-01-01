@@ -89,10 +89,6 @@ pub fn play_thread(
     // 静音帧只用于喂 ALSA 防止欠载，不写入 AEC 参考时间线；真正有 TTS 音频到达时
     // 以该包的真实 ALSA delay 重新锚定参考，避免长时间补静音造成参考漂移/错位。
     let mut silence_since_audio = false;
-    // snd_pcm_delay() 偶发异常大值（实测唤醒应答出现过 32761 帧≈682ms，
-    // 常规仅 4085~4685 帧≈255~293ms）。异常值会把 AEC 参考推到 600ms 后，
-    // 整段播放期间参考对不上、回声全漏，因此只接受 0.6s 内的有效读数。
-    let mut last_valid_delay = 4800usize;
 
     loop {
         if !running.load(Ordering::Relaxed) {
@@ -230,21 +226,10 @@ pub fn play_thread(
                                 silence_since_audio = false;
                             }
                             let raw_delay = pcm.delay().unwrap_or(0).max(0) as usize;
-                            // 使用真实 ALSA 排队延迟（TTS 整句写入时可达 200~300ms），
-                            // 但过滤 snd_pcm_delay() 偶发的异常尖峰（如 32761 帧）。
-                            let delay_frames = if raw_delay > 9_600 {
-                                log::warn!(
-                                    "[play] snd_pcm_delay 异常 {} 帧，沿用上次有效延迟 {} 帧",
-                                    raw_delay,
-                                    last_valid_delay
-                                );
-                                last_valid_delay
-                            } else {
-                                if raw_delay > 1_000 {
-                                    last_valid_delay = raw_delay;
-                                }
-                                raw_delay
-                            };
+                            // snd_pcm_delay() 包含整句 TTS 已写入 ALSA 但尚未播放的排队量；
+                            // 实测会从 2223 一路增长到 32761 帧（约 682ms），这是真实延迟，
+                            // 不能当异常钳小，否则 AEC 参考会提前几百毫秒、回声完全对不上。
+                            let delay_frames = raw_delay;
                             let ahead_frames = delay_frames.saturating_sub(frames_written - ref_from_frame);
                             let played_frames = frames_written - ref_from_frame;
                             let from_sample = ref_from_frame * actual_channels as usize;
