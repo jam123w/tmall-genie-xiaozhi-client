@@ -193,6 +193,8 @@ static UPLOAD_NOISE_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic:
 static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(450);
 /// 当前 AGC 增益（*10），平滑攻防避免逐块跳变。
 static UPLOAD_AGC_GAIN_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
+/// 播放期间 AEC 残余回声底噪（RMS*10），用于区分残余回声和真人插话/唤醒应答期间开口。
+static PLAY_ECHO_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900);
 
 /// SGP 回调：status==0 是原厂 wku + libace 已完成波束形成/AEC/降噪后的
 /// 连续 16k 单声道 SGP PCM（每块约 1024 字节 = 512 样本 = 32ms）。
@@ -247,17 +249,31 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
 
     let playing = playback_active();
     let gain = if playing {
-        // 播放期间不做放大，只对 AEC 残余回声做残响门控：
-        // libace 后播放期 1s 平均残余约 60~130，但句尾会尖峰到 220~260（云端会误识成“饺子”等）；
-        // 真人插话原始 SGP 通常 600+，所以 180 以下压到近零，180~420 平滑过渡，420+ 原样通过供云端打断。
-        UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
-        if rms <= 180.0 {
+        // 播放期间 libace 后 AEC 残余约 60~130 RMS，远低于真人正常说话（实测唤醒应答期间
+        // 正常音量说话约 180~400 RMS）。v1.4.32 把 180~420 几乎压掉，导致用户按正常习惯
+        // 在“我在，你说”/TTS 播放期间接着说指令时被当成残余回声静音，只有大声喊才通过。
+        // 这里只在残余底噪水平静音，越过动态门限后的真人语音走与普通说话相同的 AGC，
+        // 既保留提示音/播报期间插话，又不放大残余回声。
+        let mut pf = PLAY_ECHO_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
+        if rms < 160.0 {
+            pf = pf * 0.98 + rms * 0.02;
+        }
+        pf = pf.clamp(55.0, 140.0);
+        PLAY_ECHO_FLOOR_X10.store((pf * 10.0) as u32, Ordering::Relaxed);
+        let play_gate = (pf * 1.45).max(155.0);
+        if rms < play_gate {
+            UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
             0.03
-        } else if rms >= 420.0 {
-            1.0
         } else {
-            let t = (rms - 180.0) / 240.0;
-            0.03 + 0.97 * t * t
+            let sig = level.max(rms * 0.85);
+            let agc = (UPLOAD_TARGET_RMS / sig.max(1.0)).clamp(1.0, UPLOAD_MAX_GAIN);
+            let t = ((rms - play_gate) / 40.0).clamp(0.0, 1.0);
+            let gate_factor = t * t * (3.0 - 2.0 * t);
+            let desired = 1.0 + (agc - 1.0) * gate_factor;
+            let cur = UPLOAD_AGC_GAIN_X10.load(Ordering::Relaxed) as f32 / 10.0;
+            let next = (cur * 0.40 + desired * 0.60).clamp(1.0, UPLOAD_MAX_GAIN);
+            UPLOAD_AGC_GAIN_X10.store((next * 10.0) as u32, Ordering::Relaxed);
+            next
         }
     } else {
         // 用平滑电平与当前块电平的较大值估计信号强度：起音快，避免大声起音时仍套用旧增益。
