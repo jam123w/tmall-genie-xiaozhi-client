@@ -30,9 +30,17 @@ unsafe extern "C" {
     fn wku_shim_stop();
 }
 
+/// 一帧 32ms 的 SGP 上行 PCM 块，附带该块在增益前的 AEC clean 原始 RMS。
+/// 打断检测必须用与这帧对齐的原始 RMS，不能用全局「最近值」代替，
+/// 否则编码线程稍有排队就会拿旧帧（甚至上一句话）的 RMS 误判。
+pub struct SgpChunk {
+    pub bytes: Vec<u8>,
+    pub raw_rms: f32,
+}
+
 struct WkuChannels {
     wake_tx: UnboundedSender<WakeEvent>,
-    sgp_tx: SyncSender<Vec<u8>>,
+    sgp_tx: SyncSender<SgpChunk>,
 }
 
 static CHANNELS: OnceLock<Mutex<Option<WkuChannels>>> = OnceLock::new();
@@ -42,7 +50,7 @@ fn channels_cell() -> &'static Mutex<Option<WkuChannels>> {
 }
 
 /// 在启动 wku 引擎前注册事件出口（全进程只调用一次）。
-pub fn install_channels(wake_tx: UnboundedSender<WakeEvent>, sgp_tx: SyncSender<Vec<u8>>) {
+pub fn install_channels(wake_tx: UnboundedSender<WakeEvent>, sgp_tx: SyncSender<SgpChunk>) {
     if let Ok(mut guard) = channels_cell().lock() {
         *guard = Some(WkuChannels { wake_tx, sgp_tx });
     }
@@ -243,7 +251,7 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
     }
     if let Ok(guard) = channels_cell().lock() {
         if let Some(ch) = guard.as_ref() {
-            match ch.sgp_tx.try_send(bytes) {
+            match ch.sgp_tx.try_send(SgpChunk { bytes, raw_rms: rms }) {
                 Ok(_) => {}
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {}
                 Err(_) => {}

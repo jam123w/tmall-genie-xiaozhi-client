@@ -160,7 +160,7 @@ impl AudioBridge {
 
         // 原厂 wku 回调出口：唤醒/本地控制词走 wake_tx，实时 SGP PCM 走编码线程。
         if config.wakeword.enabled {
-            let (sgp_tx, sgp_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+            let (sgp_tx, sgp_rx) = std::sync::mpsc::sync_channel::<crate::wku::SgpChunk>(64);
             crate::wku::install_channels(wake_tx, sgp_tx);
             let sgp_cap_tx = cap_tx.clone();
             let opus_rate = audio_config.opus_sample_rate;
@@ -196,7 +196,9 @@ impl AudioBridge {
                     let mut sgp_msgs: u64 = 0;
                     let mut sgp_sq: f64 = 0.0;
                     let mut sgp_n: u64 = 0;
-                    while let Ok(bytes) = sgp_rx.recv() {
+                    while let Ok(chunk) = sgp_rx.recv() {
+                        let bytes = chunk.bytes;
+                        let raw_rms = chunk.raw_rms;
                         if let Some(f) = dump.as_mut() {
                             if dumped + bytes.len() <= 24_000_000 {
                                 use std::io::Write;
@@ -221,22 +223,39 @@ impl AudioBridge {
                             sgp_sq = 0.0;
                             sgp_n = 0;
                         }
+                        let vad_on = vad_enabled.load(Ordering::Relaxed);
+                        let barge_now = barge_mode.load(Ordering::Relaxed);
+                        if barge_now != last_barge_mode {
+                            local_vad.reset();
+                            last_barge_mode = barge_now;
+                        }
+                        if !vad_on {
+                            local_vad.reset();
+                        } else if barge_now {
+                            // 打断检测：每个 32ms 块用与这块 PCM 对齐的原始 clean RMS。
+                            if let Some(is_start) = local_vad.feed(raw_rms, true) {
+                                let ev = if is_start {
+                                    AudioCaptureEvent::SpeechStart
+                                } else {
+                                    AudioCaptureEvent::SpeechEnd
+                                };
+                                if sgp_cap_tx.blocking_send(ev).is_err() {
+                                    log::warn!("WKU SGP 本地 VAD 接收端已关闭");
+                                    return;
+                                }
+                                log::info!(
+                                    "[local-vad] {} raw_rms={:.0}",
+                                    if is_start { "SpeechStart" } else { "SpeechEnd" },
+                                    raw_rms
+                                );
+                            }
+                        }
                         while pending.len() >= frame_samples {
                             let frame: Vec<i16> = pending.drain(..frame_samples).collect();
                             let sq: f64 = frame.iter().map(|&v| (v as f64) * (v as f64)).sum();
                             let frame_rms = (sq / frame.len().max(1) as f64).sqrt() as f32;
-                            if vad_enabled.load(Ordering::Relaxed) {
-                                let barge = barge_mode.load(Ordering::Relaxed);
-                                if barge != last_barge_mode {
-                                    local_vad.reset();
-                                    last_barge_mode = barge;
-                                }
-                                let vad_rms = if barge {
-                                    crate::wku::last_clean_raw_rms()
-                                } else {
-                                    frame_rms
-                                };
-                                if let Some(is_start) = local_vad.feed(vad_rms, barge) {
+                            if vad_on && !barge_now {
+                                if let Some(is_start) = local_vad.feed(frame_rms, false) {
                                     let ev = if is_start {
                                         AudioCaptureEvent::SpeechStart
                                     } else {
@@ -252,8 +271,6 @@ impl AudioBridge {
                                         frame_rms
                                     );
                                 }
-                            } else {
-                                local_vad.reset();
                             }
                             match encoder.encode(&frame) {
                                 Ok(data) if !data.is_empty() => {
