@@ -143,9 +143,13 @@ extern "C" fn on_wku(data: *const c_char, len: c_int, status: c_int) {
     }
 }
 
-/// SGP 回调：status==0 是实时 16k 单声道 S16_LE PCM（每包约 32ms/1024B），
-/// 也是唤醒后上传给云端 ASR 的音频来源。status 1/2/3 分别是唤醒播报、
-/// 回放缓存等，不属于实时用户语音，这里直接忽略。
+/// SGP 回调：status==0 是原厂引擎内部处理后的 16k 单声道 PCM。
+///
+/// 注意：原厂 wku + libace 内部还会再做一层波束/AEC。我们上游已经用原厂
+/// libaiengine 做过双麦 AEC；把 clean 音频再塞进 wku 的 4ch 链路后，wku
+/// 内部的二次处理会把 clean 当回声再次相减，导致 SGP 与 clean 严重不一致
+/// （提示音漏出、用户语音被吃）。因此这里只把 SGP 回调当“上传窗口计时”
+/// 信号，不再转发它的 PCM；真正上行音频由 record 线程直接送 AEC clean。
 extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -156,21 +160,41 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     if status != 0 || data.is_null() || len <= 0 {
         return;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    LAST_SGP_AT.store(now_ms, Ordering::Relaxed);
+}
+
+/// 当前是否处于 wku 的 SGP 上传窗口（最近 300ms 内收到过 status=0 的 SGP）。
+pub fn upload_window_open() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // 与 on_sgp 中同一个 static 需要通过函数暴露；用独立的静态时间戳避免跨函数 static 不可见。
+    // 这里改为读取全局 ATOMIC 时钟（见 LAST_SGP_AT）。
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_SGP_AT.load(Ordering::Relaxed);
+    last != 0 && now_ms.saturating_sub(last) <= 300
+}
+
+static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 把外部 AEC clean 的 16k 单声道 PCM（S16_LE）送入 Opus 上行编码线程。
+pub fn send_clean_pcm(samples: &[i16]) {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for &v in samples {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
     if let Ok(guard) = channels_cell().lock() {
         if let Some(ch) = guard.as_ref() {
-            // 编码线程短暂拥塞时丢弃该块，绝不能阻塞 wku 实时回调线程。
-            match ch.sgp_tx.try_send(bytes.to_vec()) {
+            match ch.sgp_tx.try_send(bytes) {
                 Ok(_) => {}
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    if n <= 5 || n % 2000 == 0 {
-                        log::warn!("[wku] cb_sgp 编码队列已满，丢弃一块 len={}", len);
-                    }
-                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
                 Err(_) => {}
             }
-        } else {
-            log::warn!("[wku] cb_sgp 无接收通道");
         }
     }
 }
