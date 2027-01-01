@@ -86,6 +86,9 @@ pub fn play_thread(
     let silence_frames = (actual_rate / 100).max(1) as usize; // 10ms
     let silence_pcm: Vec<i16> = vec![0i16; silence_frames * actual_channels as usize];
     let keepalive_target = (actual_rate as usize * 3 / 100).max(silence_frames); // 30ms 水位
+    // 静音帧只用于喂 ALSA 防止欠载，不写入 AEC 参考时间线；真正有 TTS 音频到达时
+    // 以该包的真实 ALSA delay 重新锚定参考，避免长时间补静音造成参考漂移/错位。
+    let mut silence_since_audio = false;
 
     loop {
         if !running.load(Ordering::Relaxed) {
@@ -124,13 +127,7 @@ pub fn play_thread(
                     }
                 }
                 if written > 0 {
-                    let after = pcm.delay().unwrap_or(0).max(0) as usize;
-                    let ahead = after.saturating_sub(written);
-                    reference_tap.push_interleaved(
-                        &silence_pcm[..written * actual_channels as usize],
-                        actual_channels,
-                        ahead,
-                    );
+                    silence_since_audio = true;
                 }
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -148,6 +145,7 @@ pub fn play_thread(
                 if packet.epoch != last_epoch {
                     if last_epoch != u64::MAX {
                         reference_tap.reset();
+                        silence_since_audio = false;
                         // 清空 ALSA 里已写入但还没播完的旧缓冲，然后从新音频开始。
                         if let Err(e) = pcm.prepare() {
                             log::warn!("Playback flush prepare failed: {}", e);
@@ -222,6 +220,11 @@ pub fn play_thread(
                         // Pushing at decode time put the reference ~170ms ahead of
                         // the actual speaker output, so libace AEC could not cancel it.
                         if frames_written > ref_from_frame {
+                            if silence_since_audio {
+                                // 播放队列前面可能垫着静音；丢弃旧参考段，从本包真实起始时刻重锚。
+                                reference_tap.reset();
+                                silence_since_audio = false;
+                            }
                             let raw_delay = pcm.delay().unwrap_or(0).max(0) as usize;
                             // ALSA 在 xrun 恢复后的首包有时会把整个硬件缓冲（实测 32401 帧≈675ms）
                             // 当作 delay 返回，若直接用于参考排期，AEC 参考会晚 0.6 秒才出现，
