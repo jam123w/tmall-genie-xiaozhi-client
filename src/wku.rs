@@ -188,10 +188,27 @@ static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// 放大后仍低于噪声门限，不会重新触发误识。
 const UPLOAD_GAIN: f32 = 4.0;
 
-/// 把外部 AEC clean 的 16k 单声道 PCM（S16_LE）送入 Opus 上行编码线程。
-pub fn send_clean_pcm(samples: &[i16]) {
-    let mut bytes = Vec::with_capacity(samples.len() * 2);
-    for &v in samples {
+/// 把外部 AEC clean 的 16k 双麦 PCM（S16_LE）选优后送入 Opus 上行编码线程。
+///
+/// 原厂 AEC 的两路输出在提示音期间对近端人声的保留差异很大（同一句话左右
+/// 声道 RMS 可能相差 3~4 倍，差的一路会把人声压成噪声），所以每个 32ms 块
+/// 选择能量更大的一路作为上行输入，再做 4x 增益与软限幅。
+pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
+    let n = left.len().min(right.len());
+    if n == 0 {
+        return;
+    }
+    let mut energy_l = 0f64;
+    let mut energy_r = 0f64;
+    for i in 0..n {
+        let l = left[i] as f64;
+        let r = right[i] as f64;
+        energy_l += l * l;
+        energy_r += r * r;
+    }
+    let chosen = if energy_r > energy_l { right } else { left };
+    let mut bytes = Vec::with_capacity(n * 2);
+    for &v in &chosen[..n] {
         let ax = (v as f32 * UPLOAD_GAIN).abs();
         let y = if ax <= 24000.0 {
             ax

@@ -722,7 +722,7 @@ pub fn record_thread_wku(
         // 会把已由 libaiengine 消过回声的 clean 再减一次，既漏提示音又吃人声。
         // 上传窗口由 wku 的 status=0 SGP 回调计时打开，窗内直接上行 AEC clean。
         if crate::wku::upload_window_open() {
-            crate::wku::send_clean_pcm(&clean_l);
+            crate::wku::send_clean_pcm(&clean_l, &clean_r);
         }
         total_out_frames += OUT_FRAMES as u64;
         hist_mic.extend_from_slice(&mic_l);

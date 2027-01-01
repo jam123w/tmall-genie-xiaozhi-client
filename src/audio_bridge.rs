@@ -160,7 +160,7 @@ impl AudioBridge {
                     let mut sgp_n: u64 = 0;
                     while let Ok(bytes) = sgp_rx.recv() {
                         if let Some(f) = dump.as_mut() {
-                            if dumped + bytes.len() <= 6_000_000 {
+                            if dumped + bytes.len() <= 24_000_000 {
                                 use std::io::Write;
                                 let _ = f.write_all(&bytes);
                                 dumped += bytes.len();
