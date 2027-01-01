@@ -22,6 +22,9 @@ use tokio::sync::broadcast;
 const FOLLOWUP_PREROLL_PACKETS: usize = 75;
 /// 连续对话等待用户说话的超时时间（届时回到 Idle，不向云端上传任何音频）。
 const FOLLOWUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// realtime 聆听兜底：本地开流后若云端长时间没有任何文本/音频响应（例如 MQTT 连接半断），
+/// 自动停止上传并熄灭指示灯，避免永久停在 Listening、灯常亮。
+const REALTIME_LISTEN_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 struct ScheduledTimer {
@@ -72,6 +75,8 @@ pub struct CoreController {
     music_playing: bool,
     /// 本地定时器（“定时X分钟 / 定时到X点”），到点播放提醒音。
     timers: Vec<ScheduledTimer>,
+    /// 最近一次收到云端文本/音频消息的时间，用于 realtime 聆听无响应兜底。
+    last_server_activity: Instant,
     config: Config,
     net_tx: mpsc::Sender<NetCommand>,
     audio_bridge: Arc<AudioBridge>,
@@ -112,6 +117,7 @@ impl CoreController {
             pending_music: None,
             music_playing: false,
             timers: Vec::new(),
+            last_server_activity: Instant::now(),
             config,
             net_tx,
             audio_bridge,
@@ -154,8 +160,14 @@ impl CoreController {
     // 处理来自 NetLink 的事件
     pub async fn handle_net_event(&mut self, event: NetEvent) {
         match event {
-            NetEvent::Text(text) => self.process_server_text(text).await,
-            NetEvent::Binary(data) => self.process_server_audio(data).await,
+            NetEvent::Text(text) => {
+                self.last_server_activity = Instant::now();
+                self.process_server_text(text).await
+            }
+            NetEvent::Binary(data) => {
+                self.last_server_activity = Instant::now();
+                self.process_server_audio(data).await
+            }
             NetEvent::Connected => {
                 log::info!("Network Connected (MQTT)");
                 if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
@@ -335,6 +347,7 @@ impl CoreController {
         self.ignore_server_tts = false;
         self.should_mute_mic = false;
         self.listening_active = true;
+        self.last_server_activity = Instant::now();
         // 本地应答即将出声：先按播放窗口留在 PGA=52，避免应答开头被高增益档破坏 AEC 标定。
         crate::wku::mark_playback_now();
         self.sync_mic_gain();
@@ -597,6 +610,7 @@ impl CoreController {
         self.listening_active = true;
         self.followup_arm_at = None;
         self.followup_wait_until = None;
+        self.last_server_activity = Instant::now();
         self.upload_sent_count = 0;
         self.upload_drop_count = 0;
         let now = Instant::now();
@@ -660,6 +674,7 @@ impl CoreController {
         self.upload_drop_count = 0;
         self.state = SystemState::Listening;
         self.followup_until = Some(now + Duration::from_secs(12));
+        self.last_server_activity = now;
         led::on();
         self.broadcast_state();
         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
@@ -826,6 +841,7 @@ impl CoreController {
                             // 由云端 VAD/STT 判断插话并打断，不做本地 RMS 打断。
                             self.listening_active = true;
                             self.followup_until = None;
+                            self.last_server_activity = Instant::now();
                         } else {
                             self.listening_active = false;
                             self.followup_until = None;
@@ -862,6 +878,7 @@ impl CoreController {
                         } else if self.is_realtime() {
                             // realtime 流不关闭：继续上传 AEC clean，云端等下一句话或超时关闭会话。
                             self.listening_active = true;
+                            self.last_server_activity = Instant::now();
                             led::on();
                             self.state = SystemState::Listening;
                             self.broadcast_state();
@@ -904,6 +921,13 @@ impl CoreController {
             "stt" => {
                 if let Some(text_content) = msg.text {
                     log::info!("STT Result: {}", text_content);
+                    if self.ignore_server_tts
+                        && !self.listening_active
+                        && self.state == SystemState::Idle
+                    {
+                        log::info!("Ignoring stale STT while idle/ignored: {}", text_content);
+                        return;
+                    }
                     if is_close_command(&text_content) {
                         self.handle_close_command(&text_content).await;
                         return;
@@ -1135,8 +1159,46 @@ impl CoreController {
             }
         }
         self.sync_mic_gain();
+        // 本地音乐自然播完：清掉 music_playing 和旧回合的 TTS 拦截状态，
+        // 避免下次唤醒仍走“音乐播放中唤醒”分支。
+        if self.music_playing
+            && !self.audio_bridge.is_music_active()
+            && !self.audio_bridge.is_playback_busy()
+        {
+            log::info!("Local music playback ended naturally; clearing music state");
+            self.music_playing = false;
+            self.ignore_server_tts = false;
+            self.sync_mic_gain();
+        }
         if self.is_realtime() {
-            // realtime 模式没有本地预录/本地 VAD/定时回 Idle，会话由云端控制。
+            // realtime 模式没有本地预录/本地 VAD/定时回 Idle，但必须有聆听无响应兜底：
+            // 云端/网络长时间无任何消息时停止上传并回 Idle，避免永久 Listening、灯常亮。
+            if self.listening_active
+                && self.state == SystemState::Listening
+                && !self.tts_playing
+                && !self.should_mute_mic
+                && self.last_server_activity.elapsed() >= REALTIME_LISTEN_IDLE_TIMEOUT
+            {
+                log::warn!(
+                    "Realtime listen timeout ({:?} without server response); stopping upload and returning to Idle",
+                    self.last_server_activity.elapsed()
+                );
+                self.listening_active = false;
+                self.should_mute_mic = false;
+                self.followup_until = None;
+                self.followup_arm_at = None;
+                self.followup_wait_until = None;
+                self.preroll.clear();
+                self.audio_bridge.set_local_vad(false);
+                // 丢弃本次已放弃回合可能迟到的云端 TTS，直到下次本地唤醒。
+                self.ignore_server_tts = true;
+                led::off();
+                self.state = SystemState::Idle;
+                self.broadcast_state();
+                if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
+                    log::error!("Failed to send state 3 to GUI: {}", e);
+                }
+            }
             return;
         }
         if crate::buttons::is_mic_muted() {

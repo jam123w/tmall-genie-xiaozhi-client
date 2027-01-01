@@ -118,9 +118,10 @@ impl NetLink {
         let mut udp_task: Option<AbortTask> = None;
         let mut session_id = String::new();
 
-        // MQTT keepalive is 240s. Send PINGREQ more frequently and use a
-        // watchdog on any incoming MQTT packet to detect half-open links.
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(90));
+        // MQTT keepalive is 240s. Send PINGREQ frequently and use a short
+        // watchdog on any incoming MQTT packet (including PINGRESP) to detect
+        // half-open Wi-Fi/TCP links within ~1 minute instead of several minutes.
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
         ping_interval.tick().await; // consume the immediate first tick
         let mut last_rx = Instant::now();
 
@@ -202,7 +203,7 @@ impl NetLink {
                 Some(cmd) = self.rx_cmd.recv() => {
                     match cmd {
                         NetCommand::SendText(text) => {
-                            log::debug!("MQTT publish text: {}", text);
+                            log::info!("MQTT publish text: {}", text);
                             writer
                                 .publish(&mqtt_cfg.publish_topic, text.as_bytes())
                                 .await?;
@@ -244,8 +245,11 @@ impl NetLink {
                     }
                 }
                 _ = ping_interval.tick() => {
-                    if last_rx.elapsed() > Duration::from_secs(300) {
-                        return Err(anyhow::anyhow!("MQTT heartbeat timeout"));
+                    if last_rx.elapsed() > Duration::from_secs(70) {
+                        return Err(anyhow::anyhow!(
+                            "MQTT heartbeat timeout (no packet for {:?})",
+                            last_rx.elapsed()
+                        ));
                     }
                     writer.ping().await?;
                 }

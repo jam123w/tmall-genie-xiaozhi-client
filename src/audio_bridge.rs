@@ -139,6 +139,8 @@ pub struct AudioBridge {
     play_tx: mpsc::Sender<PlayPacket>,
     play_epoch: Arc<AtomicU64>,
     playback_end_ms: Arc<AtomicU64>,
+    /// 音乐下载/解码线程仍在运行（或尚未开始播放）：controller 用它在音乐自然结束时清理状态。
+    music_active: Arc<AtomicBool>,
     local_vad_enabled: Arc<AtomicBool>,
     barge_in_mode: Arc<AtomicBool>,
     wake_ack_index: AtomicU64,
@@ -174,6 +176,7 @@ impl AudioBridge {
         let (play_tx, play_rx) = mpsc::channel::<PlayPacket>(100);
         let play_epoch = Arc::new(AtomicU64::new(0));
         let playback_end_ms = Arc::new(AtomicU64::new(0));
+        let music_active = Arc::new(AtomicBool::new(false));
         let local_vad_enabled = Arc::new(AtomicBool::new(false));
         let barge_in_mode = Arc::new(AtomicBool::new(false));
 
@@ -378,6 +381,7 @@ impl AudioBridge {
             play_tx,
             play_epoch,
             playback_end_ms,
+            music_active,
             local_vad_enabled,
             barge_in_mode,
             wake_ack_index: AtomicU64::new(0),
@@ -412,6 +416,11 @@ impl AudioBridge {
     pub fn flush_playback(&self) {
         let epoch = self.play_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         log::info!("Local playback flushed for barge-in (epoch={})", epoch);
+    }
+
+    /// 本地音乐是否仍在下载/解码/输出（结束时由解码线程清零）。
+    pub fn is_music_active(&self) -> bool {
+        self.music_active.load(Ordering::SeqCst)
     }
 
     /// 本地 ALSA 里是否仍有尚未播完的音频（含 TTS 尾音/提示音/音乐）。
@@ -506,7 +515,10 @@ impl AudioBridge {
     pub fn play_music_url(&self, request: MusicRequest) {
         let play_tx = self.play_tx.clone();
         let play_epoch = self.play_epoch.clone();
+        let music_active = self.music_active.clone();
+        let music_active_async = music_active.clone();
         let epoch = play_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        music_active.store(true, Ordering::SeqCst);
         log::info!(
             "Music playback requested: title=\"{}\" artist=\"{}\" url={} (epoch={})",
             request.title,
@@ -523,6 +535,7 @@ impl AudioBridge {
                         bytes.len()
                     );
                     let title = request.title.clone();
+                    let music_active_thread = music_active.clone();
                     let spawn_res = std::thread::Builder::new()
                         .name("music-decode".into())
                         .spawn(move || {
@@ -537,17 +550,22 @@ impl AudioBridge {
                                     e
                                 ),
                             }
+                            music_active_thread.store(false, Ordering::SeqCst);
                         });
                     if let Err(e) = spawn_res {
+                        music_active_async.store(false, Ordering::SeqCst);
                         log::error!("Failed to spawn music decode thread: {}", e);
                     }
                 }
-                Err(e) => log::error!(
-                    "Music download failed: title=\"{}\" url={} err={:#}",
-                    request.title,
-                    request.url,
-                    e
-                ),
+                Err(e) => {
+                    music_active_async.store(false, Ordering::SeqCst);
+                    log::error!(
+                        "Music download failed: title=\"{}\" url={} err={:#}",
+                        request.title,
+                        request.url,
+                        e
+                    );
+                }
             }
         });
     }
