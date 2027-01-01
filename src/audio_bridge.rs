@@ -82,10 +82,10 @@ impl LocalSpeechVad {
                 self.noise_floor = self.noise_floor * 0.95 + rms * 0.05;
                 self.noise_floor = self.noise_floor.clamp(20.0, 380.0);
             }
-            let threshold = (self.noise_floor * 2.0).max(420.0);
+            let threshold = (self.noise_floor * 2.0).max(600.0);
             if rms > threshold {
                 self.above_count = self.above_count.saturating_add(1);
-                if self.above_count >= 3 {
+                if self.above_count >= 5 {
                     self.speaking = true;
                     self.above_count = 0;
                     self.below_count = 0;
@@ -190,6 +190,9 @@ impl AudioBridge {
                     let mut pending: Vec<i16> = Vec::with_capacity(frame_samples * 3);
                     let mut local_vad = LocalSpeechVad::new();
                     let mut last_barge_mode = false;
+                    // 进入打断监听后先屏蔽一小段：TTS 开始瞬间队列里还可能有用户上一句话的尾音，
+                    // 且刚开播时播放参考尚未稳定，立即判打断会导致每次播报刚开头就被自己掐断。
+                    let mut barge_arm_at: Option<std::time::Instant> = None;
                     // 诊断：把进编码器的 16k SGP PCM 落盘（最多 6MB≈3 分钟），用于排查识别不准。
                     let mut dump = std::fs::File::create("/tmp/sgp_app.pcm").ok();
                     let mut dumped: usize = 0;
@@ -199,6 +202,24 @@ impl AudioBridge {
                     while let Ok(chunk) = sgp_rx.recv() {
                         let bytes = chunk.bytes;
                         let raw_rms = chunk.raw_rms;
+                        let vad_on = vad_enabled.load(Ordering::Relaxed);
+                        let barge_now = barge_mode.load(Ordering::Relaxed);
+                        if barge_now != last_barge_mode {
+                            local_vad.reset();
+                            last_barge_mode = barge_now;
+                            if barge_now {
+                                // 丢弃进入打断模式前积压在队列里的旧音频（用户上一句话的尾音），
+                                // 否则这些 raw_rms 很高的旧块会在播报刚开始时立刻误触发打断。
+                                pending.clear();
+                                while sgp_rx.try_iter().next().is_some() {}
+                                barge_arm_at = Some(std::time::Instant::now());
+                                sgp_sq = 0.0;
+                                sgp_n = 0;
+                                continue;
+                            } else {
+                                barge_arm_at = None;
+                            }
+                        }
                         if let Some(f) = dump.as_mut() {
                             if dumped + bytes.len() <= 24_000_000 {
                                 use std::io::Write;
@@ -223,17 +244,15 @@ impl AudioBridge {
                             sgp_sq = 0.0;
                             sgp_n = 0;
                         }
-                        let vad_on = vad_enabled.load(Ordering::Relaxed);
-                        let barge_now = barge_mode.load(Ordering::Relaxed);
-                        if barge_now != last_barge_mode {
-                            local_vad.reset();
-                            last_barge_mode = barge_now;
-                        }
                         if !vad_on {
                             local_vad.reset();
                         } else if barge_now {
                             // 打断检测：每个 32ms 块用与这块 PCM 对齐的原始 clean RMS。
-                            if let Some(is_start) = local_vad.feed(raw_rms, true) {
+                            let armed = barge_arm_at
+                                .map(|t| t.elapsed() >= std::time::Duration::from_millis(350))
+                                .unwrap_or(false);
+                            if armed {
+                                if let Some(is_start) = local_vad.feed(raw_rms, true) {
                                 let ev = if is_start {
                                     AudioCaptureEvent::SpeechStart
                                 } else {
@@ -248,6 +267,7 @@ impl AudioBridge {
                                     if is_start { "SpeechStart" } else { "SpeechEnd" },
                                     raw_rms
                                 );
+                                }
                             }
                         }
                         while pending.len() >= frame_samples {
