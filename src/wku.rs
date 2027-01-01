@@ -152,12 +152,15 @@ extern "C" fn on_wku(data: *const c_char, len: c_int, status: c_int) {
 }
 
 /// 记录线程把硬件回环参考 ch3 的每 50ms RMS 上报到这里；
-/// 仅当 >40（静默底噪约 20~30、播放时约 400~900）时刷新“扬声器正在出声”时间戳。
-/// 上行增益用它判断播放窗口：播放期间固定 1x，避免把提示音残余放大后送给云端。
+/// 静默底噪约 20~30，TTS 播放时约 600~1300，刚停播的功放/尾音残留约 56~87。
+/// 上行增益用它判断播放窗口：播放期间不放大，只保留明显高于 AEC 残余的人声（插话）。
+const HW_REF_PLAY_THRESHOLD: f32 = 150.0;
 static PLAYBACK_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn note_hw_ref_rms(hw_ref_rms: f32) {
-    if hw_ref_rms > 40.0 {
+    // 扬声器实际播放时 ch3 回环约 600~1300 RMS；播放停止后功放/尾音残留约 56~87 RMS。
+    // 门限过低（40）会把 TTS 结束后的 1~2 秒尾音也判成播放中，导致后续对话语音增益被压成 1x。
+    if hw_ref_rms > HW_REF_PLAY_THRESHOLD {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -172,20 +175,24 @@ fn playback_active() -> bool {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let last = PLAYBACK_LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
-    last != 0 && now_ms.saturating_sub(last) <= 250
+    last != 0 && now_ms.saturating_sub(last) <= 200
 }
 
 /// 上行自适应噪声门 + 语音提升（与 v1.4.29 之前经过验证的上行增益逻辑一致，
 /// 但现在输入换成原厂 libace 处理后的 SGP PCM，且用硬件 ch3 回环判断播放状态）：
-///   - 底噪（SGP 约 38~60 RMS）保持 1x；
-///   - 非播放期间，语音帧（SGP 实测 300~1000 RMS）平滑后越过 140/210 门限提升到 16x 并软限幅；
-///   - 播放期间（含唤醒应答/TTS 回声残余，实测 1s RMS 约 66~110、单块偶发到 200~400）
-///     固定 1x，保证提示音残余不会被放大成云端可识别的人声。
-const UPLOAD_SPEECH_GAIN: f32 = 16.0;
+/// v1.4.31 实测：固定 16x 在安静语音（1s RMS 120~130）时输出仅约 1350~1500，
+/// 云端 VAD 收不到；而在正常/偏大语音（1s RMS 500~1600）时输出 8000~15000
+/// 撞上软限幅，ASR 反而识别成“有永波/小宝/孙5款门”等错句。
+/// 改为目标电平 AGC：把非播放期的语音块拉到约 4500 RMS，小声明音也够云端 VAD，
+/// 大声自动降增益避免削波失真。
+const UPLOAD_TARGET_RMS: f32 = 4500.0;
+const UPLOAD_MAX_GAIN: f32 = 48.0;
 /// 噪声底估计（RMS*10 存成整数），只在安静帧上缓慢更新。
 static UPLOAD_NOISE_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(450);
 /// 平滑后的信号电平（RMS*10）。
 static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(450);
+/// 当前 AGC 增益（*10），平滑攻防避免逐块跳变。
+static UPLOAD_AGC_GAIN_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
 
 /// SGP 回调：status==0 是原厂 wku + libace 已完成波束形成/AEC/降噪后的
 /// 连续 16k 单声道 SGP PCM（每块约 1024 字节 = 512 样本 = 32ms）。
@@ -239,24 +246,46 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
 
     let playing = playback_active();
-    let gain_level = if playing { rms } else { level };
-    let (gate_low, gate_high) = if playing {
-        (0.0, 0.0)
-    } else {
-        // 实测 SGP 底噪 ~40~60；安静说话块峰值 300~500，正常说话 500~1000。
-        ((floor * 1.50).max(140.0), (floor * 2.00).max(210.0))
-    };
     let gain = if playing {
-        1.0
-    } else if gain_level <= gate_low {
-        1.0
-    } else if gain_level >= gate_high {
-        UPLOAD_SPEECH_GAIN
+        // 播放期间不做放大，只对 AEC 残余回声做残响门控：
+        // libace 后播放期 1s 平均残余约 60~130，但句尾会尖峰到 220~260（云端会误识成“饺子”等）；
+        // 真人插话原始 SGP 通常 600+，所以 180 以下压到近零，180~420 平滑过渡，420+ 原样通过供云端打断。
+        UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
+        if rms <= 180.0 {
+            0.03
+        } else if rms >= 420.0 {
+            1.0
+        } else {
+            let t = (rms - 180.0) / 240.0;
+            0.03 + 0.97 * t * t
+        }
     } else {
-        let t = (gain_level - gate_low) / (gate_high - gate_low);
-        1.0 + (UPLOAD_SPEECH_GAIN - 1.0) * t
+        // 用平滑电平与当前块电平的较大值估计信号强度：起音快，避免大声起音时仍套用旧增益。
+        let sig = level.max(rms * 0.85);
+        // 实测 SGP 底噪 ~35~60；轻声说话 1s RMS 约 100~150，正常说话 200~800。
+        let gate_low = (floor * 1.40).max(90.0);
+        let gate_high = (floor * 1.90).max(125.0);
+        let desired = if sig <= gate_low {
+            1.0
+        } else {
+            let t = ((sig - gate_low) / (gate_high - gate_low)).clamp(0.0, 1.0);
+            let gate_factor = t * t * (3.0 - 2.0 * t);
+            let agc = (UPLOAD_TARGET_RMS / sig.max(1.0)).clamp(1.0, UPLOAD_MAX_GAIN);
+            1.0 + (agc - 1.0) * gate_factor
+        };
+        let cur = UPLOAD_AGC_GAIN_X10.load(Ordering::Relaxed) as f32 / 10.0;
+        let next = if desired > cur {
+            // 快速起音，保留句首辅音
+            cur * 0.40 + desired * 0.60
+        } else {
+            // 较快回落，句间底噪不长时间被放大
+            cur * 0.55 + desired * 0.45
+        }
+        .clamp(1.0, UPLOAD_MAX_GAIN);
+        UPLOAD_AGC_GAIN_X10.store((next * 10.0) as u32, Ordering::Relaxed);
+        next
     };
-    // 软限幅：16x 后超过 24000 的部分按 4:1 压缩，绝对峰值不超过 32767。
+    // 软限幅：AGC 后超过 24000 的部分按 4:1 压缩，绝对峰值不超过 32767。
     let mut out_bytes = Vec::with_capacity(bytes.len());
     for pair in bytes.chunks_exact(2) {
         let v = i16::from_le_bytes([pair[0], pair[1]]) as f32;
