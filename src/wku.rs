@@ -261,8 +261,8 @@ pub fn set_capture_high_gain(enabled: bool) {
     }
     CAPTURE_GAIN_MODE.store(desired, Ordering::Relaxed);
     // 输入增益切换后重置噪声底/AGC，避免沿用另一档位下的底噪导致把环境噪声拉满。
-    // 高增益档实测安静时底噪约 160~220 RMS；初值按 200 起算，避免从 190 慢爬或从 240 偏高。
-    let floor = if enabled { 2000 } else { 450 };
+    // 高增益档唤醒后实测底噪约 200~340 RMS（1s 平均）。初值 240，门限随实际底噪跟踪。
+    let floor = if enabled { 2400 } else { 450 };
     UPLOAD_NOISE_FLOOR_X10.store(floor, Ordering::Relaxed);
     UPLOAD_LEVEL_X10.store(floor, Ordering::Relaxed);
     UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
@@ -321,16 +321,16 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     UPLOAD_LEVEL_X10.store((level * 10.0) as u32, Ordering::Relaxed);
     let mut floor = UPLOAD_NOISE_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
     if !playing {
-        if level < floor {
-            // 环境变安静时较快回落
-            floor = floor * 0.90 + level * 0.10;
-        } else if level < floor * 1.40 {
-            floor = floor * 0.98 + level * 0.02;
-        } else if level < floor * 1.80 {
-            // 持续环境噪声略高于底噪时缓慢抬高，避免语音把噪声底一起带高
-            floor = floor * 0.997 + level * 0.003;
+        // 用当前块 rms 跟底噪：环境噪声 200~340 RMS 时约 0.3~1s 内贴近；
+        // 语音块大多高于 1.6 倍底噪，只会让底噪极慢上移，不会把整句语音当底噪。
+        if rms < floor {
+            floor = floor * 0.90 + rms * 0.10;
+        } else if rms < floor * 1.25 {
+            floor = floor * 0.97 + rms * 0.03;
+        } else if rms < floor * 1.60 {
+            floor = floor * 0.997 + rms * 0.003;
         }
-        floor = floor.clamp(120.0, 240.0);
+        floor = floor.clamp(120.0, 360.0);
         UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
     }
     let gain = if playing {
@@ -361,13 +361,13 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
             next
         }
     } else {
-        // 用平滑电平与当前块电平的较大值估计信号强度：起音快，避免大声起音时仍套用旧增益。
-        let sig = level.max(rms * 0.85);
-        // 实测安静底噪 160~220，正常说话 SGP raw_rms 约 350~800。
-        // 安静时门限约 250/315（再与 rms*0.85 比较）：280~300 的环境噪声仍被 0.3 倍压掉，
-        // 389 这类正常音量能完整打开 AGC 到历史可识别的 4000+ RMS。
-        let gate_low = (floor * 1.30).max(90.0);
-        let gate_high = (floor * 1.65).max(125.0);
+        // 直接用当前 32ms 块的 rms 判门限：不再用 0.7 慢平滑的 level 维持开门，
+        // 否则一句话结束后 0.5s 内仍会把底噪按高增益放大，云端 VAD 迟迟不判停顿。
+        let sig = rms;
+        // 实测高增益底噪 1s 平均 200~340；门限 1.45/1.85 倍底噪，
+        // 底噪 240 时约 348/444：常态噪声全部压到 0.3 倍，正常语音峰值 400+ 进入 AGC。
+        let gate_low = (floor * 1.45).max(90.0);
+        let gate_high = (floor * 1.85).max(125.0);
         let desired = if sig <= gate_low {
             UPLOAD_IDLE_GAIN
         } else {
@@ -381,8 +381,9 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
             // 快速起音，保留句首辅音
             cur * 0.25 + desired * 0.75
         } else {
-            // 较快回落，句间底噪不长时间被放大
-            cur * 0.55 + desired * 0.45
+            // 快速闭合：句子结束后 2~3 个 32ms 块内把增益降回底噪档，
+            // 给云端 VAD 明确的停顿，避免把后续环境噪声一起上传导致不返回 STT。
+            cur * 0.30 + desired * 0.70
         }
         .clamp(UPLOAD_IDLE_GAIN, UPLOAD_MAX_GAIN);
         UPLOAD_AGC_GAIN_X10.store((next * 10.0) as u32, Ordering::Relaxed);
