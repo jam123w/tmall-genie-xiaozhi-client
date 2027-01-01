@@ -15,9 +15,10 @@ pub enum AudioEvent {
     SpeechEnd,
 }
 
-/// 连续对话用的轻量本地语音活动检测，输入为 SGP 编码线程的 20ms 帧 RMS。
-/// 阈值为自适应底噪倍数加绝对下限：安静底噪 ~65 RMS 时约 500 触发，
-/// 即使当前底噪偏高（250~300 RMS）也不会误触发；用户正常说话 RMS 通常 >1000。
+/// 连续对话用的轻量本地语音活动检测，输入为原厂 wku cb_sgp 输出的
+/// 16k 单声道 PCM 的 20ms 帧 RMS（已含原厂 AEC/降噪，无额外上行增益）。
+/// 阈值为自适应底噪倍数加绝对下限：底噪 ~100~150 RMS 时约 500 触发；
+/// 播放期间 AEC 残余 32ms 块 RMS 的 p99≈405，600 门限可避免被残余回声误打断。
 struct LocalSpeechVad {
     noise_floor: f32,
     speaking: bool,

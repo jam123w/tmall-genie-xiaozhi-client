@@ -1,9 +1,10 @@
 //! 原厂 alispeech wku 本地唤醒引擎接入（armhf 设备内置 libwakeup_sync_api.so）。
 //!
-//! 数据链路：
-//!   ALSA hw:0,1 (48k/4ch) -> 取重复对中的 24k 有效帧 -> 3:2 线性重采样到 16k
-//!   -> [mic0, mic1, playback_ref, playback_ref] 4ch/512 帧 -> wku_shim_feed
-//!   -> cb_wku (唤醒/本地控制词 JSON) / cb_sgp (实时 16k 单声道 SGP PCM，用于云端 ASR 上行)
+//! 数据链路（与原厂 2.16 一致）：
+//!   ALSA dsnoop_16 (16k/4ch/S32_LE) -> 取高 16 位得 S16 4ch
+//!   [mic0, mic1, aux, hw_playback_ref(ch3)] 原样 800 帧/块 -> wku_shim_feed
+//!   -> cb_wku (唤醒/本地控制词 JSON)
+//!   -> cb_sgp status==0 (原厂 libace 处理后的 16k 单声道 PCM) -> Opus 上传云端
 //!
 //! 词表为原厂固定 14 词模型，不支持任意自定义唤醒词；已验证“天猫精灵 / 你好天猫”
 //! 及本地控制词“打开/关闭/精灵退出/精灵暂停/声音大一点/声音小一点/下一首/下一个”。
@@ -30,9 +31,8 @@ unsafe extern "C" {
     fn wku_shim_stop();
 }
 
-/// 一帧 32ms 的 SGP 上行 PCM 块，附带该块在增益前的 AEC clean 原始 RMS。
-/// 打断检测必须用与这帧对齐的原始 RMS，不能用全局「最近值」代替，
-/// 否则编码线程稍有排队就会拿旧帧（甚至上一句话）的 RMS 误判。
+/// 一帧约 32ms 的原厂 wku cb_sgp 上行 PCM 块（16k 单声道 S16_LE），
+/// 附带该块原始 RMS，用于本地 VAD/打断门限判断。
 pub struct SgpChunk {
     pub bytes: Vec<u8>,
     pub raw_rms: f32,
@@ -151,13 +151,17 @@ extern "C" fn on_wku(data: *const c_char, len: c_int, status: c_int) {
     }
 }
 
-/// SGP 回调：status==0 是原厂引擎内部处理后的 16k 单声道 PCM。
+/// SGP 回调：status==0 是原厂 wku + libace 已完成波束形成/AEC/降噪后的
+/// 连续 16k 单声道 SGP PCM（每块约 1024 字节 = 512 样本 = 32ms）。
 ///
-/// 注意：原厂 wku + libace 内部还会再做一层波束/AEC。我们上游已经用原厂
-/// libaiengine 做过双麦 AEC；把 clean 音频再塞进 wku 的 4ch 链路后，wku
-/// 内部的二次处理会把 clean 当回声再次相减，导致 SGP 与 clean 严重不一致
-/// （提示音漏出、用户语音被吃）。因此这里只把 SGP 回调当“上传窗口计时”
-/// 信号，不再转发它的 PCM；真正上行音频由 record 线程直接送 AEC clean。
+/// 2.16 原厂链路里回声消除由 wku/libace 使用硬件回环参考 ch3 完成：
+/// 实测播放中文 TTS 提示音期间，原始双麦 RMS≈4700，而 cb_sgp 输出 RMS≈125
+/// （ERLE≈31dB），且与麦克风回声相关系数接近 0。因此这里直接把 SGP PCM
+/// 送入 Opus 上行编码线程，不再叠加软件参考的 libaiengine AEC 或额外增益。
+///
+/// status==1/2/3 是唤醒/VAD 事件附带的预缓存片段（status==1 只给长度、data 为空；
+/// 随后 status==2/3 会重新下发同一段缓冲，同时 status==0 连续流不中断），
+/// 为避免向云端重复注入旧音频，只转发 status==0。
 extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -165,130 +169,41 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     if n <= 5 || n % 2000 == 0 {
         log::info!("[wku] cb_sgp call={} len={} status={}", n, len, status);
     }
-    if status != 0 || data.is_null() || len <= 0 {
+    if data.is_null() || len <= 0 {
         return;
     }
+    if status != 0 {
+        log::debug!("[wku] 忽略非连续 SGP 片段: status={} len={}", status, len);
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) };
+    let mut sum = 0f64;
+    let mut count = 0usize;
+    for pair in bytes.chunks_exact(2) {
+        let v = i16::from_le_bytes([pair[0], pair[1]]) as f64;
+        sum += v * v;
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    let rms = (sum / count as f64).sqrt() as f32;
+
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     LAST_SGP_AT.store(now_ms, Ordering::Relaxed);
 
-    // 实测原厂 wku + libace 的 cb_sgp 输出并不含有效 AEC：播放 TTS 期间
-    // SGP RMS 仍有 300~1200，云端会把它识别成用户说话。原厂回声消除在
-    // libaiengine 的 aec_api 中完成，因此上行改由 record 线程直接发送
-    // aec_api 的 clean_l；这里只保留 SGP 回调计时，不再转发它的 PCM。
-    let _ = (data, len);
-}
-
-/// 当前是否处于 wku 的 SGP 上传窗口（最近 300ms 内收到过 status=0 的 SGP）。
-pub fn upload_window_open() -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    // 与 on_sgp 中同一个 static 需要通过函数暴露；用独立的静态时间戳避免跨函数 static 不可见。
-    // 这里改为读取全局 ATOMIC 时钟（见 LAST_SGP_AT）。
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let last = LAST_SGP_AT.load(Ordering::Relaxed);
-    last != 0 && now_ms.saturating_sub(last) <= 300
-}
-
-static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// 上行自适应噪声门 + 语音提升。
-/// 本机底噪约 110~160 RMS、正常说话约 260~400 RMS：
-/// 底噪保持 1x（不再把环境噪声放大到 1800+ RMS 淹没云端 VAD），
-/// 超过自适应噪声门限的语音才提升到 12x，并软限幅。
-const UPLOAD_SPEECH_GAIN: f32 = 16.0;
-/// 噪声底估计（RMS*10 存成整数），只在安静帧上缓慢更新。
-static UPLOAD_NOISE_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1400);
-/// 平滑后的信号电平（RMS*10）：单帧瞬态噪声不会触发语音增益，持续人声约 100ms 内拉满。
-static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1400);
-/// 最近一个 32ms 块在增益前的 clean 能量（仅供诊断/兼容）。
-static LAST_CLEAN_RAW_RMS_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-pub fn last_clean_raw_rms() -> f32 {
-    LAST_CLEAN_RAW_RMS_X10.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0
-}
-
-/// 把外部 AEC clean 的 16k 双麦 PCM（S16_LE）选优后送入 Opus 上行编码线程。
-pub fn send_clean_pcm(left: &[i16], right: &[i16], ref_rms: f32) {
-    let n = left.len().min(right.len());
-    if n == 0 {
-        return;
-    }
-    // 实测 libaiengine 的 left(clean_l) 通道 ERLE 最优（唤醒应答期间 clean_l≈96，
-    // clean_r≈459）；之前按“能量大者优先”会在播放时选到残余回声更大的 clean_r，
-    // 再被语音增益放大，导致云端把音箱自己的 TTS 当成用户说话而自问自答。
-    // 固定使用 left 通道，保证 AEC 输出最干净且通道特性稳定。
-    let chosen = &left[..n];
-    let mut energy = 0f64;
-    for i in 0..n {
-        let l = chosen[i] as f64;
-        energy += l * l;
-    }
-    let rms = ((energy / n as f64).sqrt()) as f32;
-    use std::sync::atomic::Ordering;
-    LAST_CLEAN_RAW_RMS_X10.store((rms * 10.0) as u32, Ordering::Relaxed);
-
-    // 平滑电平：偶尔一帧 280 的噪声脉冲只会让平滑值到 ~184，不会直接 12x 放大；
-    // 持续说话 3~5 帧后才进入高增益。
-    let mut level = UPLOAD_LEVEL_X10.load(Ordering::Relaxed) as f32 / 10.0;
-    level = level * 0.70 + rms * 0.30;
-    UPLOAD_LEVEL_X10.store((level * 10.0) as u32, Ordering::Relaxed);
-
-    // 自适应噪声底：只在平滑电平接近底噪时缓慢跟随，人声不拉高底噪。
-    let mut floor = UPLOAD_NOISE_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
-    if level < floor * 1.40 {
-        floor = floor * 0.98 + level * 0.02;
-    } else if level < floor * 1.80 {
-        floor = floor * 0.997 + level * 0.003;
-    }
-    floor = floor.clamp(60.0, 240.0);
-    UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
-
-    let playing = ref_rms > 60.0;
-    // 播放期间：只用当前块原始 RMS 决策，并把门限抬高，残余回声（通常 90~180）
-    // 保持 1x 不放大；用户真正插话（raw > 350~400）仍会拉满增益送云端打断。
-    // 非播放期间：用平滑电平 + 正常门限，提升正常说话的可识别度。
-    let gain_level = if playing { rms } else { level };
-    let (gate_low, gate_high) = if playing {
-        ((floor * 2.0).max(260.0), (floor * 2.7).max(380.0))
-    } else {
-        // 实测夜间底噪 ~70~95 RMS：门限压低到 140/210，安静说话的 160~250 也能拉满增益。
-        ((floor * 1.50).max(140.0), (floor * 2.00).max(210.0))
-    };
-    // 播放期间不再放大 AEC 残余：即使 ERLE 27dB，TTS 残余仍有 ~200 RMS，
-    // 乘 16 倍会变成 3000+ RMS，和用户说话一样响，云端 ASR 就会识别成用户插话。
-    // 保持原始电平（1x），真插话时用户 raw clean 本身就有几百~几千 RMS。
-    let gain = if playing {
-        1.0
-    } else if gain_level <= gate_low {
-        1.0
-    } else if gain_level >= gate_high {
-        UPLOAD_SPEECH_GAIN
-    } else {
-        let t = (gain_level - gate_low) / (gate_high - gate_low);
-        1.0 + (UPLOAD_SPEECH_GAIN - 1.0) * t
-    };
-    let mut bytes = Vec::with_capacity(n * 2);
-    for &v in &chosen[..n] {
-        let ax = (v as f32 * gain).abs();
-        let y = if ax <= 24000.0 {
-            ax
-        } else {
-            (24000.0 + (ax - 24000.0) * 0.25).min(32767.0)
-        };
-        let out = (if v >= 0 { y } else { -y }) as i16;
-        bytes.extend_from_slice(&out.to_le_bytes());
-    }
     if let Ok(guard) = channels_cell().lock() {
         if let Some(ch) = guard.as_ref() {
-            match ch.sgp_tx.try_send(SgpChunk { bytes, raw_rms: rms }) {
+            match ch.sgp_tx.try_send(SgpChunk {
+                bytes: bytes.to_vec(),
+                raw_rms: rms,
+            }) {
                 Ok(_) => {}
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    static DROPS: AtomicU64 = AtomicU64::new(0);
                     let n = DROPS.fetch_add(1, Ordering::Relaxed) + 1;
                     if n <= 3 || n % 100 == 0 {
                         log::warn!("[sgp] 上行队列满，丢弃新帧 (累计 {})", n);
@@ -299,6 +214,18 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16], ref_rms: f32) {
         }
     }
 }
+
+/// 当前是否处于 wku 的 SGP 连续上传窗口（最近 300ms 内收到过 status==0 的 SGP）。
+pub fn upload_window_open() -> bool {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_SGP_AT.load(std::sync::atomic::Ordering::Relaxed);
+    last != 0 && now_ms.saturating_sub(last) <= 300
+}
+
+static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 启动 wku 引擎（调用前必须先 install_channels）。
 pub fn start_engine(cfg: &WakeWordConfig) -> Result<()> {
@@ -334,7 +261,7 @@ pub fn start_engine(cfg: &WakeWordConfig) -> Result<()> {
     Ok(())
 }
 
-/// 喂入一帧 16k/4ch/S16_LE 512 帧（2048 个 i16）数据。
+/// 喂入一帧 16k/4ch/S16_LE 数据（通常 800 帧 = 3200 个 i16）。
 pub fn feed(frame_i16: &[i16]) -> i32 {
     let frames = (frame_i16.len() / 4) as c_int;
     unsafe { wku_shim_feed(frame_i16.as_ptr(), frames) }

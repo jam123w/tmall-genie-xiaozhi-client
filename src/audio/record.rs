@@ -4,11 +4,9 @@ use anyhow::{bail, Result};
 
 use super::alsa_device;
 use super::audio_system::AudioConfig;
-use super::aec::AdaptiveEchoCanceller;
 use super::echo_ref::EchoReference;
 use super::frontend::AudioFrontEnd;
 use super::opus_codec::OpusEncoder;
-use super::echo_supp::SpectralEchoSuppressor;
 use super::AudioCaptureEvent;
 
 /// Lightweight energy VAD used only by the legacy fallback wake gate when
@@ -216,17 +214,15 @@ pub fn record_thread(
 }
 
 
-/// 与已经真机验证过的 wku_probe 完全一致的原厂采样打开方式：
-/// `snd_pcm_open` + `snd_pcm_set_params(S16_LE, RW_INTERLEAVED, 48k, 4ch, resample=1, latency=200ms)`。
-/// 走 `/home/root/.asoundrc` 的 `genie_tdm` dsnoop，避免直接独占 `hw:0,1` 时周期/缓冲不同
-/// 导致 libace 降噪状态异常（应用内 SGP 底噪 250~300 RMS，而探针只有 ~65 RMS）。
+/// 原厂 2.16 录音/唤醒采集封装：`dsnoop_16`（系统 alsa.conf 定义）
+/// 原生 16 kHz / 4ch / S32_LE，每周期 800 帧（50ms）。
 mod wku_alsa {
     use anyhow::{bail, Result};
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 
     const SND_PCM_STREAM_CAPTURE: c_int = 1;
-    const SND_PCM_FORMAT_S16_LE: c_int = 2;
+    const SND_PCM_FORMAT_S32_LE: c_int = 10;
     const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 
     unsafe extern "C" {
@@ -280,7 +276,7 @@ mod wku_alsa {
             let rc = unsafe {
                 snd_pcm_set_params(
                     pcm,
-                    SND_PCM_FORMAT_S16_LE,
+                    SND_PCM_FORMAT_S32_LE,
                     SND_PCM_ACCESS_RW_INTERLEAVED,
                     channels as c_uint,
                     rate as c_uint,
@@ -290,19 +286,29 @@ mod wku_alsa {
             };
             if rc < 0 {
                 unsafe { snd_pcm_close(pcm) };
-                bail!("snd_pcm_set_params({} {}Hz {}ch) 失败: {}", device, rate, channels, err_str(rc));
+                bail!(
+                    "snd_pcm_set_params({} {}Hz {}ch S32_LE) 失败: {}",
+                    device,
+                    rate,
+                    channels,
+                    err_str(rc)
+                );
             }
-            Ok(Self { pcm, device: device.to_string() })
+            Ok(Self {
+                pcm,
+                device: device.to_string(),
+            })
         }
 
-        /// 阻塞读取恰好 `frames` 个 48k/4ch 原始帧；出错时按 probe 的方式 recover。
-        pub fn read_exact(&self, buf: &mut [i16], frames: usize, channels: usize) -> Result<()> {
+        /// 阻塞读取恰好 `frames` 个 16k/4ch/S32_LE 原始帧（每个样本 4 字节）。
+        pub fn read_exact(&self, buf: &mut [u8], frames: usize, channels: usize) -> Result<()> {
+            let frame_bytes = channels * 4;
             let mut got = 0usize;
             while got < frames {
                 let rc = unsafe {
                     snd_pcm_readi(
                         self.pcm,
-                        buf.as_mut_ptr().add(got * channels) as *mut c_void,
+                        buf.as_mut_ptr().add(got * frame_bytes) as *mut c_void,
                         (frames - got) as c_ulong,
                     )
                 };
@@ -313,7 +319,12 @@ mod wku_alsa {
                     if r < 0 {
                         let p = unsafe { snd_pcm_prepare(self.pcm) };
                         if p < 0 {
-                            bail!("WKU ALSA recover={} prepare={} 失败: {}", r, p, err_str(p));
+                            bail!(
+                                "WKU ALSA recover={} prepare={} 失败: {}",
+                                r,
+                                p,
+                                err_str(p)
+                            );
                         }
                     }
                     continue;
@@ -338,381 +349,114 @@ mod wku_alsa {
 
 /// 原厂 wku 本地唤醒/前端采集线程（方糖 C1 MT8516）。
 ///
-/// 优先走原厂 `.asoundrc` 的 `genie_tdm`（dsnoop hw:0,1），以 48kHz/4ch/S16_LE 读取 TDM：
-///   - 硬件每个 24k 样本重复两次，ch0/ch2 是两路麦克风，ch1/ch3 为无效数据；
-///   - 取每对重复样本中的第一个得到 24k 有效帧，再 3:2 线性重采样到 16k；
-///   - 每 512 帧（32ms）组成 `[mic0, mic1, playback_ref, playback_ref]` 喂给原厂 wku 引擎；
-///   - 唤醒/本地控制词由 cb_wku 回调，实时降噪后的 SGP PCM 由 cb_sgp 回调，
-///     再经独立编码线程 Opus(16k->24k/20ms) 上传给云端（未唤醒时控制器直接丢弃）。
-/// 粗略估计 mic 相对 ref 的延迟（互相关峰值，16k 采样，8x 下采样到 2k，
-/// 搜索 -1s..+1s，分辨率 0.5ms）。正值表示 mic 里的回声比 ref 晚。
-fn estimate_echo_lag(mic: &[i16], reference: &[i16]) -> (i32, f64, f64) {
-    const DS: usize = 16;
-    let n = mic.len().min(reference.len()) / DS;
-    let mut md = Vec::with_capacity(n);
-    let mut rd = Vec::with_capacity(n);
-    for k in 0..n {
-        let mut sm = 0i64;
-        let mut sr = 0i64;
-        for j in 0..DS {
-            sm += mic[k * DS + j] as i64;
-            sr += reference[k * DS + j] as i64;
-        }
-        md.push(sm as f64);
-        rd.push(sr as f64);
-    }
-    let norm = |a: &[f64], b: &[f64], lag: isize| -> f64 {
-        let mut num = 0.0f64;
-        let mut ea = 0.0f64;
-        let mut eb = 0.0f64;
-        let len = a.len() as isize;
-        for i in 0..a.len() {
-            let j = i as isize - lag;
-            if j < 0 || j >= len {
-                continue;
-            }
-            let x = a[i];
-            let y = b[j as usize];
-            num += x * y;
-            ea += x * x;
-            eb += y * y;
-        }
-        if ea <= 1e-9 || eb <= 1e-9 { 0.0 } else { num / (ea.sqrt() * eb.sqrt()) }
-    };
-    // 下采样后采样率 1kHz，搜索 ±1s 共 ±1000 点。
-    let max_lag = 1000isize;
-    let mut best_lag = 0isize;
-    let mut best_corr = f64::NEG_INFINITY;
-    for lag in -max_lag..=max_lag {
-        let c = norm(&md, &rd, lag);
-        if c > best_corr {
-            best_corr = c;
-            best_lag = lag;
-        }
-    }
-    let corr0 = norm(&md, &rd, 0);
-    // lag 的单位是 1k 采样点 -> 转成 16k 采样点。
-    ((best_lag * 16) as i32, best_corr, corr0)
-}
-
-struct AdaptiveEchoPath {
-    aec_l: AdaptiveEchoCanceller,
-    aec_r: AdaptiveEchoCanceller,
-    supp_l: SpectralEchoSuppressor,
-    supp_r: SpectralEchoSuppressor,
-    echo_l: Vec<i16>,
-    echo_r: Vec<i16>,
-    supp_out_l: Vec<i16>,
-    supp_out_r: Vec<i16>,
-}
-
-impl AdaptiveEchoPath {
-    fn new() -> Self {
-        Self {
-            aec_l: AdaptiveEchoCanceller::new_left(Some(
-                "/data/xiaozhi/aec_model_l.bin".to_string(),
-            )),
-            aec_r: AdaptiveEchoCanceller::new_right(Some(
-                "/data/xiaozhi/aec_model_r.bin".to_string(),
-            )),
-            supp_l: SpectralEchoSuppressor::new(),
-            supp_r: SpectralEchoSuppressor::new(),
-            echo_l: vec![0i16; 512],
-            echo_r: vec![0i16; 512],
-            supp_out_l: vec![0i16; 512],
-            supp_out_r: vec![0i16; 512],
-        }
-    }
-
-    fn process(
-        &mut self,
-        mic_l: &[i16],
-        mic_r: &[i16],
-        reference: &[i16],
-        clean_l: &mut [i16],
-        clean_r: &mut [i16],
-    ) {
-        self.aec_l
-            .process(mic_l, reference, clean_l, &mut self.echo_l);
-        self.supp_l
-            .process(&*clean_l, &self.echo_l, &mut self.supp_out_l);
-        clean_l.copy_from_slice(&self.supp_out_l[..clean_l.len()]);
-
-        self.aec_r
-            .process(mic_r, reference, clean_r, &mut self.echo_r);
-        self.supp_r
-            .process(&*clean_r, &self.echo_r, &mut self.supp_out_r);
-        clean_r.copy_from_slice(&self.supp_out_r[..clean_r.len()]);
-    }
-}
-
-enum EchoProcessor {
-    Factory(super::factory_aec::FactoryAec),
-    Adaptive(AdaptiveEchoPath),
-}
-
-impl EchoProcessor {
-    fn new() -> Self {
-        match super::factory_aec::FactoryAec::new() {
-            Ok(aec) => Self::Factory(aec),
-            Err(e) => {
-                log::warn!("[aec-factory] 原厂 AEC 初始化失败，回退自研 NLMS: {:#}", e);
-                Self::Adaptive(AdaptiveEchoPath::new())
-            }
-        }
-    }
-
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Factory(_) => "factory-libaiengine",
-            Self::Adaptive(_) => "adaptive-nlms",
-        }
-    }
-
-    fn process(
-        &mut self,
-        mic_l: &[i16],
-        mic_r: &[i16],
-        reference: &[i16],
-        clean_l: &mut [i16],
-        clean_r: &mut [i16],
-    ) {
-        match self {
-            Self::Factory(aec) => aec.process(mic_l, mic_r, reference, clean_l, clean_r),
-            Self::Adaptive(p) => p.process(mic_l, mic_r, reference, clean_l, clean_r),
-        }
-    }
-
-    fn log_periodic(&mut self, mic_rms: f64, clean_rms: f64) {
-        match self {
-            Self::Factory(_) => {
-                let erle = if clean_rms > 1e-6 {
-                    20.0 * (mic_rms.max(1.0) / clean_rms).log10()
-                } else {
-                    99.0
-                };
-                log::info!(
-                    "[aec-factory] mic_rms={:.0} clean_rms={:.0} erle={:.1}dB",
-                    mic_rms,
-                    clean_rms,
-                    erle
-                );
-            }
-            Self::Adaptive(p) => {
-                log::info!(
-                    "[aec-nlms] lag={:.1}ms locked={} corr={:.3} wnorm={:.2} erle={:.1}dB",
-                    p.aec_l.lag_ms(),
-                    p.aec_l.lag_locked(),
-                    p.aec_l.last_corr(),
-                    p.aec_l.weight_norm(),
-                    p.aec_l.last_erle_db()
-                );
-                p.aec_l.save_if_dirty();
-                p.aec_r.save_if_dirty();
-            }
-        }
-    }
-}
-
+/// 与原厂 2.16 完全一致：
+///   - 从 `dsnoop_16` 以 16kHz / 4ch / S32_LE 原生采样（周期 800 帧 = 50ms）；
+///   - 每个 S32 样本取高 16 位得到 S16，通道布局保持不变：
+///       ch0=mic0, ch1=mic1, ch2=备用(近静音), ch3=硬件播放回环参考；
+///   - 4ch/800 帧**原样**送入原厂 wku（内部 libace 完成双麦波束形成 + 硬件参考 AEC +
+///     降噪/AGC），不再做 48k→16k 重采样、不再用软件时间线 echo_ref 做参考、
+///     也不再叠加 libaiengine 的二次 AEC；
+///   - 唤醒/本地控制词由 cb_wku 回调；上传给云端的 PCM 直接使用 wku `cb_sgp`
+///     （status==0）的连续 16k 单声道处理后音频（libwakeup_sync_api 已实测在播放
+///     提示音期间相对原始双麦有约 31dB 回声抑制，残余 RMS≈125，低于近端人声）。
 pub fn record_thread_wku(
     _config: &AudioConfig,
     wake_cfg: &crate::wakeword::WakeWordConfig,
     cap_tx: mpsc::Sender<AudioCaptureEvent>,
     running: &AtomicBool,
-    echo_ref: EchoReference,
+    _echo_ref: EchoReference,
 ) -> Result<()> {
-    const CAP_RATE: u32 = 48_000;
+    const CAP_RATE: u32 = 16_000;
     const CAP_CH: usize = 4;
-    const RAW_FRAMES: usize = 1536; // 48k 32ms -> 24k 768 -> 16k 512
-    const OUT_FRAMES: usize = 512;
+    const FRAMES: usize = 800; // dsnoop_16 原生周期 800 帧 = 50ms
 
-    // 与探针一致：老配置 hw:0,1 时优先改走 .asoundrc 的 genie_tdm dsnoop，
-    // 打开失败再回退到配置值；其他配置值按用户配置打开。
+    // 原厂设备是 dsnoop_16（hw:0,1 的 16k/4ch/S32 视图）。
+    // 兼容旧配置里的 hw:0,1 / genie_tdm / genie_cap，统一改用原厂设备。
     let configured = wake_cfg.wku_capture_device.as_str();
-    let mut candidates: Vec<&str> = Vec::new();
-    if configured == "hw:0,1" {
-        candidates.push("genie_tdm");
-        candidates.push(configured);
-    } else {
-        candidates.push(configured);
-    }
-    let mut capture = None;
-    for dev in candidates {
-        match wku_alsa::WkuPcmCapture::open(dev, CAP_RATE, CAP_CH as u32) {
-            Ok(c) => {
-                log::info!(
-                    "WKU 采集设备已打开: {} (configured={}) rate={} ch={} S16_LE latency=200ms",
-                    c.device,
-                    configured,
-                    CAP_RATE,
-                    CAP_CH
-                );
-                capture = Some(c);
-                break;
-            }
-            Err(e) => log::warn!("WKU 采集设备 {} 打开失败: {}", dev, e),
-        }
-    }
-    let Some(capture) = capture else {
-        bail!("无法打开 WKU 采集设备（configured={}）", configured);
+    let device = match configured {
+        "" | "hw:0,1" | "genie_tdm" | "genie_cap" => "dsnoop_16",
+        other => other,
     };
+    let capture = match wku_alsa::WkuPcmCapture::open(device, CAP_RATE, CAP_CH as u32) {
+        Ok(c) => c,
+        Err(e) => bail!(
+            "无法打开原厂 WKU 采集设备 {}（configured={}）: {:#}",
+            device,
+            configured,
+            e
+        ),
+    };
+    log::info!(
+        "WKU 采集设备已打开: {} (configured={}) rate={} ch={} S32_LE -> S16(高16位), 每块 {} 帧({}ms)",
+        capture.device,
+        configured,
+        CAP_RATE,
+        CAP_CH,
+        FRAMES,
+        FRAMES * 1000 / CAP_RATE as usize
+    );
 
-    // 先启动原厂 wku 引擎，再进入采集循环
     if let Err(e) = crate::wku::start_engine(wake_cfg) {
         log::error!("WKU 引擎启动失败: {:#}", e);
         return Err(e);
     }
 
-    let mut raw_buf = vec![0i16; RAW_FRAMES * CAP_CH];
-    let mut out = vec![0i16; OUT_FRAMES * CAP_CH];
-    let mut ref_buf = vec![0i16; OUT_FRAMES];
-    let mut mic_l = vec![0i16; OUT_FRAMES];
-    let mut mic_r = vec![0i16; OUT_FRAMES];
-    let mut ch1_buf = vec![0i16; OUT_FRAMES];
-    let mut ch3_buf = vec![0i16; OUT_FRAMES];
-    let mut clean_l = vec![0i16; OUT_FRAMES];
-    let mut clean_r = vec![0i16; OUT_FRAMES];
-    let mut aec_raw_l = vec![0i16; OUT_FRAMES];
-    let mut aec_raw_r = vec![0i16; OUT_FRAMES];
-    // 原厂唤醒引擎本身不做回声消除。先尝试原厂 libaiengine AEC：
-    // input 4ch=[mic_l, mic_r, 0, ref]，输出两路消除后的麦克风信号。
-    // 如果原厂库/配置初始化失败，再回退到自研 NLMS + 残余谱抑制。
-    let mut echo = EchoProcessor::new();
+    let mut raw_s32 = vec![0u8; FRAMES * CAP_CH * 4];
+    let mut out = vec![0i16; FRAMES * CAP_CH];
+    let mut total_in_frames: u64 = 0;
+    let mut feed_errors: u64 = 0;
+    let mut last_log = std::time::Instant::now();
+    let mut acc_sq = [0f64; 4];
+    let mut acc_ref_peak = 0i32;
+    let mut acc_n: u64 = 0;
 
     log::info!(
-        "WKU 采集已启动: device={} 严格每{}帧喂入 -> 24k->16k / 512帧 (echo_backend={}, ref=playback)",
-        capture.device,
-        RAW_FRAMES,
-        echo.name(),
+        "WKU 原厂前端已启动: 4ch=[mic0,mic1,aux,hw_ref(ch3)] 原样喂 wku_feed；上行直接用 cb_sgp 连续处理后 PCM(16k mono)"
     );
 
-    let mut total_out_frames: u64 = 0;
-    let mut feed_errors: u64 = 0;
-    // 诊断录音：检测到播放参考后，把“前 1 秒 + 后续 8 秒”的
-    // [mic_l, ref, aec_raw_l, aec_raw_r] 写到 /data/xiaozhi/aec_diag.raw，用于离线分析。
-    let mut diag_ring: std::collections::VecDeque<[i16; 7]> =
-        std::collections::VecDeque::with_capacity(16_512);
-    let mut diag_file: Option<std::fs::File> = None;
-    let mut diag_remaining: usize = 0;
-    let mut diag_done = false;
-    let mut last_diag = std::time::Instant::now();
-    let mut acc_mic0 = 0f64;
-    let mut acc_clean = 0f64;
-    let mut acc_raw = 0f64;
-    let mut acc_ref = 0f64;
-    let mut acc_ref_peak = 0i32;
-    let mut acc_n = 0u64;
-    // 诊断用：保留最近 2 秒 mic_l / ref（16k），计算互相关峰值延迟。
-    const HIST_LEN: usize = 32_000;
-    let mut hist_mic: Vec<i16> = Vec::with_capacity(HIST_LEN + OUT_FRAMES);
-    let mut hist_ref: Vec<i16> = Vec::with_capacity(HIST_LEN + OUT_FRAMES);
-
     while running.load(Ordering::Relaxed) {
-        // 和验证过的 wku_probe 完全一致：阻塞凑满 1536 个 48k 原始帧(32ms)再喂一次，
-        // 不再按 1024 周期拆成 21ms/43ms 抖动，否则 libace 的降噪/波束状态会失锁。
-        if !running.load(Ordering::Relaxed) {
-            break;
-        }
-        if let Err(e) = capture.read_exact(&mut raw_buf, RAW_FRAMES, CAP_CH) {
+        if let Err(e) = capture.read_exact(&mut raw_s32, FRAMES, CAP_CH) {
             log::warn!("WKU 采集读取失败: {:#}，稍后重试", e);
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
-        echo_ref.read(total_out_frames, &mut ref_buf);
-        {
-            let ref_e: f64 = ref_buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
-            super::echo_ref::mark_ref_level((ref_e / OUT_FRAMES as f64).sqrt() as f32);
+
+        // S32_LE -> S16_LE：直接取每个样本的高 16 位（字节 2,3），
+        // 保持原厂 4ch 布局，不做重采样与通道重排。
+        let n_samples = FRAMES * CAP_CH;
+        for i in 0..n_samples {
+            let b = i * 4;
+            out[i] = i16::from_le_bytes([raw_s32[b + 2], raw_s32[b + 3]]);
         }
-        {
-            let src = &raw_buf[..RAW_FRAMES * CAP_CH];
-            let uniq = RAW_FRAMES / 2; // 768 个 24k 唯一帧
-            for ff in 0..OUT_FRAMES {
-                let pos = ff as f64 * 1.5; // 24k -> 16k
-                let mut i0 = pos as usize;
-                let frac = (pos - i0 as f64) as f32;
-                let mut i1 = i0 + 1;
-                if i0 >= uniq { i0 = uniq - 1; }
-                if i1 >= uniq { i1 = uniq - 1; }
-                let s0 = (i0 * 2) * CAP_CH;
-                let s1 = (i1 * 2) * CAP_CH;
-                let m0a = src[s0] as f32;
-                let m0b = src[s1] as f32;
-                let m1a = src[s0 + 2] as f32;
-                let m1b = src[s1 + 2] as f32;
-                mic_l[ff] = (m0a + (m0b - m0a) * frac) as i16;
-                mic_r[ff] = (m1a + (m1b - m1a) * frac) as i16;
-                let c1a = src[s0 + 1] as f32;
-                let c1b = src[s1 + 1] as f32;
-                let c3a = src[s0 + 3] as f32;
-                let c3b = src[s1 + 3] as f32;
-                ch1_buf[ff] = (c1a + (c1b - c1a) * frac) as i16;
-                ch3_buf[ff] = (c3a + (c3b - c3a) * frac) as i16;
+
+        // 每块统计 4 个硬件通道，用于 1s 日志和硬件参考活跃时间戳。
+        let mut block_sq = [0f64; 4];
+        let mut block_ref_peak = 0i32;
+        for ff in 0..FRAMES {
+            let base = ff * CAP_CH;
+            for c in 0..4 {
+                let v = out[base + c] as f64;
+                block_sq[c] += v * v;
+            }
+            let rp = (out[base + 3] as i32).abs();
+            if rp > block_ref_peak {
+                block_ref_peak = rp;
             }
         }
-        // 声学回声消除：默认使用原厂 AEC；初始化失败时回退自研 NLMS。
-        echo.process(&mic_l, &mic_r, &ref_buf, &mut clean_l, &mut clean_r);
-        aec_raw_l.copy_from_slice(&clean_l);
-        aec_raw_r.copy_from_slice(&clean_r);
-        // 诊断落盘（仅在首次出现明显播放参考时触发一次）
-        if !diag_done {
-            for ff in 0..OUT_FRAMES {
-                diag_ring.push_back([mic_l[ff], mic_r[ff], ch1_buf[ff], ch3_buf[ff], ref_buf[ff], aec_raw_l[ff], aec_raw_r[ff]]);
-                if diag_ring.len() > 16_000 {
-                    diag_ring.pop_front();
-                }
-            }
-            if diag_file.is_none() {
-                let ref_energy: f64 = ref_buf.iter().map(|&x| (x as f64) * (x as f64)).sum();
-                if (ref_energy / OUT_FRAMES as f64).sqrt() > 150.0 {
-                    match std::fs::File::create("/data/xiaozhi/aec_diag.raw") {
-                        Ok(mut f) => {
-                            use std::io::Write;
-                            let mut bytes = Vec::with_capacity(diag_ring.len() * 14);
-                            for ch in diag_ring.iter() {
-                                for &v in ch.iter() {
-                                    bytes.extend_from_slice(&v.to_le_bytes());
-                                }
-                            }
-                            let _ = f.write_all(&bytes);
-                            log::info!("[aec-dump] start /data/xiaozhi/aec_diag.raw pre_roll_frames={}", diag_ring.len());
-                            diag_file = Some(f);
-                            diag_remaining = 16_000 * 8;
-                        }
-                        Err(e) => {
-                            log::warn!("[aec-dump] create failed: {}", e);
-                            diag_done = true;
-                        }
-                    }
-                }
-            } else if let Some(f) = diag_file.as_mut() {
-                use std::io::Write;
-                let mut bytes = Vec::with_capacity(OUT_FRAMES * 14);
-                for ff in 0..OUT_FRAMES {
-                    for &v in &[mic_l[ff], mic_r[ff], ch1_buf[ff], ch3_buf[ff], ref_buf[ff], aec_raw_l[ff], aec_raw_r[ff]] {
-                        bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                let _ = f.write_all(&bytes);
-                if diag_remaining > OUT_FRAMES {
-                    diag_remaining -= OUT_FRAMES;
-                } else {
-                    let _ = f.flush();
-                    log::info!("[aec-dump] done /data/xiaozhi/aec_diag.raw");
-                    diag_file = None;
-                    diag_done = true;
-                }
-            }
+        let hw_ref_rms = (block_sq[3] / FRAMES as f64).sqrt() as f32;
+        // ch3 静默底噪约 20~30 RMS、播放时约 600~1000 RMS；>40 视为扬声器正在出声。
+        // 用实际硬件回环参考（含 ALSA 排队/余音）驱动连续对话的 ref_quiet_for_ms。
+        if hw_ref_rms > 40.0 {
+            super::echo_ref::mark_ref_level(hw_ref_rms);
         }
-        for ff in 0..OUT_FRAMES {
-            // 完整原厂链路：把原始双麦和播放参考直接送入原厂 wku/libace 前端，
-            // 由原厂引擎内部完成波束形成 + AEC + 降噪 + AGC，并直接使用它的
-            // cb_sgp 输出作为上行 PCM；这里不能再喂 libaiengine 预处理的 clean，
-            // 否则原厂前端会把 clean 当回声做二次相减。
-            out[ff * CAP_CH] = mic_l[ff];
-            out[ff * CAP_CH + 1] = mic_r[ff];
-            out[ff * CAP_CH + 2] = ref_buf[ff];
-            out[ff * CAP_CH + 3] = ref_buf[ff];
+        for c in 0..4 {
+            acc_sq[c] += block_sq[c];
         }
+        if block_ref_peak > acc_ref_peak {
+            acc_ref_peak = block_ref_peak;
+        }
+        acc_n += FRAMES as u64;
+
         let rc = crate::wku::feed(&out);
         if rc != 0 {
             feed_errors += 1;
@@ -720,65 +464,26 @@ pub fn record_thread_wku(
                 log::warn!("wku_feed 返回 {} (累计 {})", rc, feed_errors);
             }
         }
-        // 原厂 wku 的 cb_sgp 实测不含有效 AEC，上行使用 libaiengine 的原厂
-        // AEC 输出 clean_l。播放期间 send_clean_pcm 内部固定 1x 增益，避免
-        // 把线性 AEC 之后的残余回声再放大后被云端当成用户说话。
-        let mut ref_sq = 0f64;
-        for &r in ref_buf.iter().take(OUT_FRAMES) {
-            ref_sq += (r as f64) * (r as f64);
-        }
-        let ref_rms = (ref_sq / OUT_FRAMES as f64).sqrt() as f32;
-        crate::wku::send_clean_pcm(&clean_l, &clean_r, ref_rms);
-        total_out_frames += OUT_FRAMES as u64;
-        hist_mic.extend_from_slice(&mic_l);
-        hist_ref.extend_from_slice(&ref_buf);
-        if hist_mic.len() > HIST_LEN + OUT_FRAMES {
-            let drop_n = hist_mic.len() - HIST_LEN;
-            hist_mic.drain(..drop_n);
-            hist_ref.drain(..drop_n);
-        }
-        for ff in 0..OUT_FRAMES {
-            let m = mic_l[ff] as f64;
-            let a = out[ff * CAP_CH] as f64;
-            let raw = aec_raw_l[ff] as f64;
-            let r = ref_buf[ff] as f64;
-            acc_mic0 += m * m;
-            acc_clean += a * a;
-            acc_raw += raw * raw;
-            acc_ref += r * r;
-            let rp = (ref_buf[ff] as i32).abs();
-            if rp > acc_ref_peak { acc_ref_peak = rp; }
-            acc_n += 1;
-        }
-        if last_diag.elapsed() >= std::time::Duration::from_secs(1) && acc_n > 0 {
-            last_diag = std::time::Instant::now();
-            let r0 = (acc_mic0 / acc_n as f64).sqrt();
-            let ra = (acc_clean / acc_n as f64).sqrt();
-            let raw_rms = (acc_raw / acc_n as f64).sqrt();
-            let rr = (acc_ref / acc_n as f64).sqrt();
+        total_in_frames += FRAMES as u64;
+
+        if last_log.elapsed() >= std::time::Duration::from_secs(1) && acc_n > 0 {
+            last_log = std::time::Instant::now();
+            let rms = [
+                (acc_sq[0] / acc_n as f64).sqrt(),
+                (acc_sq[1] / acc_n as f64).sqrt(),
+                (acc_sq[2] / acc_n as f64).sqrt(),
+                (acc_sq[3] / acc_n as f64).sqrt(),
+            ];
             log::info!(
-                "[wku-feed] mic0_rms={:.0} aec_raw_rms={:.0} aec_rms={:.0} ref_rms={:.0} ref_peak={} out_frames={}",
-                r0,
-                raw_rms,
-                ra,
-                rr,
+                "[wku-feed] mic0_rms={:.0} mic1_rms={:.0} aux_rms={:.0} hw_ref_rms={:.0} ref_peak={} out_frames={}",
+                rms[0],
+                rms[1],
+                rms[2],
+                rms[3],
                 acc_ref_peak,
-                total_out_frames
+                total_in_frames
             );
-            echo.log_periodic(r0, raw_rms);
-            if rr > 200.0 && r0 > 200.0 && hist_mic.len() >= 16_000 {
-                let (lag, corr, corr0) = estimate_echo_lag(&hist_mic, &hist_ref);
-                log::info!(
-                    "[aec-lag] best_lag_ms={:.1} corr={:.3} corr0={:.3}",
-                    lag as f32 * 1000.0 / 16_000.0,
-                    corr,
-                    corr0
-                );
-            }
-            acc_mic0 = 0.0;
-            acc_clean = 0.0;
-            acc_raw = 0.0;
-            acc_ref = 0.0;
+            acc_sq = [0f64; 4];
             acc_ref_peak = 0;
             acc_n = 0;
         }
@@ -787,8 +492,8 @@ pub fn record_thread_wku(
     crate::wku::stop_engine();
     log::info!(
         "WKU 采集已停止: 处理 16k 帧 {} ({}ms), feed_errors={}, cap_tx_closed={}",
-        total_out_frames,
-        total_out_frames * 1000 / 16_000,
+        total_in_frames,
+        total_in_frames * 1000 / CAP_RATE as u64,
         feed_errors,
         cap_tx.is_closed()
     );
