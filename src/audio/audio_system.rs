@@ -88,6 +88,7 @@ impl AudioSystem {
         cap_tx: mpsc::Sender<AudioCaptureEvent>,
         opus_rx: mpsc::Receiver<PlayPacket>,
         play_epoch: Arc<AtomicU64>,
+        playback_end_ms: Arc<AtomicU64>,
         wakeword: WakeWordConfig,
     ) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
@@ -137,13 +138,14 @@ impl AudioSystem {
             let config = config.clone();
             let play_ref = echo_ref.clone();
             let play_epoch = play_epoch.clone();
+            let playback_end_ms = playback_end_ms.clone();
             thread::Builder::new()
                 .name("audio-play".into())
                 .spawn(move || {
                     // Small delay to let capture device initialize first
                     thread::sleep(std::time::Duration::from_secs(1));
                     if let Err(e) =
-                        play_thread(&config, opus_rx, &running, play_ref, play_epoch)
+                        play_thread(&config, opus_rx, &running, play_ref, play_epoch, playback_end_ms)
                     {
                         log::error!("Playback thread error: {}", e);
                     }

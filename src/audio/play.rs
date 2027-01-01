@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use anyhow::Result;
@@ -116,12 +117,20 @@ impl PcmToAlsaConverter {
     }
 }
 
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 pub fn play_thread(
     config: &AudioConfig,
     mut opus_rx: mpsc::Receiver<PlayPacket>,
     running: &AtomicBool,
     echo_ref: EchoReference,
     play_epoch: Arc<AtomicU64>,
+    playback_end_ms: Arc<AtomicU64>,
 ) -> Result<()> {
     // 1. Open ALSA playback device with configurable sample rate, channels, and period size
     let period_size_opt = if config.playback_period_size > 0 {
@@ -162,11 +171,11 @@ pub fn play_thread(
     let mut ref_frames: u64 = 0;
     // 播放保持器：网络 TTS 包迟到或句间停顿时，用 20ms 静音帧填满 ALSA 缓冲，
     // 避免硬件欠载进入 XRUN（EPIPE）后 prepare 清空队列导致回答断断续续。
-    // 只维持约 30ms 水位：既要防止 ALSA 欠载，又不能把队列堆到 >100ms，
-    // 否则会被“异常 delay”判断误钳制为 60ms，导致 AEC 参考整体提前 40ms+ 失效。
+    // 保持约 60ms 水位：网络 TTS 包偶发迟到时可以吸收抖动，避免欠载插静音造成
+    // 听感卡顿；AEC 参考已按真实 snd_pcm_delay() 对齐，可以安全接受这段缓冲延迟。
     let silence_frames = (actual_rate / 100).max(1) as usize; // 10ms
     let silence_pcm: Vec<i16> = vec![0i16; silence_frames * actual_channels as usize];
-    let keepalive_target = (actual_rate as usize * 3 / 100).max(silence_frames); // 30ms 水位
+    let keepalive_target = (actual_rate as usize * 6 / 100).max(silence_frames); // 60ms 水位
     // 静音帧只用于喂 ALSA 防止欠载，不写入 AEC 参考时间线；真正有 TTS 音频到达时
     // 以该包的真实 ALSA delay 重新锚定参考，避免长时间补静音造成参考漂移/错位。
     let mut silence_since_audio = false;
@@ -182,6 +191,8 @@ pub fn play_thread(
         if current_epoch != last_epoch {
             reference_tap.reset();
             silence_since_audio = false;
+            // 旧 epoch 的本地排队音频已被丢弃，不能再用旧的预计播完时间阻塞音乐起播。
+            playback_end_ms.store(0, Ordering::SeqCst);
             if let Err(e) = pcm.drop() {
                 log::warn!("Playback flush drop failed: {}", e);
             }
@@ -345,6 +356,14 @@ pub fn play_thread(
                             // 实测会从 2223 一路增长到 32761 帧（约 682ms），这是真实延迟，
                             // 不能当异常钳小，否则 AEC 参考会提前几百毫秒、回声完全对不上。
                             let delay_frames = raw_delay;
+                            // 记录本地 ALSA 真正播完当前已写入音频的时间点（留 40ms 余量）。
+                            // controller 用它判断 TTS 尾音是否已经播完，避免 tts stop 一到就切音乐。
+                            let tail_ms = (delay_frames as u64 * 1000
+                                + actual_rate as u64
+                                - 1)
+                                / actual_rate as u64;
+                            let end_ms = unix_ms().saturating_add(tail_ms + 40);
+                            playback_end_ms.fetch_max(end_ms, Ordering::SeqCst);
                             let ahead_frames = delay_frames.saturating_sub(frames_written - ref_from_frame);
                             let played_frames = frames_written - ref_from_frame;
                             let from_sample = ref_from_frame * actual_channels as usize;

@@ -244,8 +244,11 @@ impl CoreController {
             request.artist,
             request.url
         );
-        if self.tts_playing || self.state == SystemState::Speaking {
-            log::info!("Music queued until current TTS finishes");
+        if self.tts_playing
+            || self.state == SystemState::Speaking
+            || self.audio_bridge.is_playback_busy()
+        {
+            log::info!("Music queued until current TTS and local playback tail finish");
             self.pending_music = Some((request, Instant::now()));
         } else {
             self.start_music_playback(request);
@@ -784,10 +787,12 @@ impl CoreController {
                         self.preroll.clear();
                         self.audio_bridge.set_barge_in_mode(false);
                         self.audio_bridge.set_local_vad(false);
-                        let pending_music = self.pending_music.take();
-                        if let Some((request, _)) = pending_music {
-                            log::info!("TTS stopped; starting queued music playback");
-                            self.start_music_playback(request);
+                        if self.pending_music.is_some() {
+                            // 云端 tts stop 只表示音频已下发完毕，ALSA 里可能还排着数百毫秒
+                            // 尾音；不能在这里切 epoch 起播音乐，否则会把最后一句直接截断。
+                            log::info!(
+                                "TTS stopped; waiting for local playback tail to drain before music"
+                            );
                         } else if self.is_realtime() {
                             // realtime 流不关闭：继续上传 AEC clean，云端等下一句话或超时关闭会话。
                             self.listening_active = true;
@@ -1037,15 +1042,19 @@ impl CoreController {
         let now = Instant::now();
         self.clear_expired_rejection();
         if !self.tts_playing {
-            let expired = self
-                .pending_music
-                .as_ref()
-                .map(|(_, at)| now.duration_since(*at) >= Duration::from_secs(4))
-                .unwrap_or(false);
-            if expired {
-                if let Some((request, _)) = self.pending_music.take() {
-                    log::warn!("Queued music request timed out waiting for TTS stop; starting now");
-                    self.start_music_playback(request);
+            let playback_busy = self.audio_bridge.is_playback_busy();
+            let pending = self.pending_music.as_ref().map(|(_, at)| now.duration_since(*at));
+            if let Some(age) = pending {
+                if !playback_busy {
+                    if let Some((request, _)) = self.pending_music.take() {
+                        log::info!("TTS tail drained; starting queued music playback");
+                        self.start_music_playback(request);
+                    }
+                } else if age >= Duration::from_secs(4) {
+                    if let Some((request, _)) = self.pending_music.take() {
+                        log::warn!("Queued music request timed out waiting for playback drain; starting now");
+                        self.start_music_playback(request);
+                    }
                 }
             }
         }

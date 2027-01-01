@@ -4,12 +4,20 @@ use tokio::sync::mpsc;
 use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, PlayPacket, PlayPayload};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-/// 本地唤醒提示音（24kHz / 单声道 / s16le PCM）：
+/// 本地唤醒提示音（48kHz / 立体声 / s16le PCM）：
 /// 每次唤醒在“我在，你说”和“你好主人”两句之间轮流切换。
-const WAKE_ACK_1_PCM: &[u8] = include_bytes!("../assets/wake_ack_1.pcm");
-const WAKE_ACK_2_PCM: &[u8] = include_bytes!("../assets/wake_ack_2.pcm");
-const WAKE_ACK_SAMPLE_RATE: u32 = 24000;
+/// 直接使用 ALSA 目标格式，避免提示音走 Opus 编解码和实时分帧编码引入额外延迟。
+const WAKE_ACK_1_PCM: &[u8] = include_bytes!("../assets/wake_ack_1_48k.pcm");
+const WAKE_ACK_2_PCM: &[u8] = include_bytes!("../assets/wake_ack_2_48k.pcm");
+const WAKE_ACK_SAMPLE_RATE: u32 = 48000;
+const WAKE_ACK_CHANNELS: u16 = 2;
+const WAKE_ACK_CHUNK_MS: u64 = 20;
+/// 先预灌 80ms 到 ALSA，再按绝对时间轴 20ms/包节拍发送。
+/// 旧实现每包 sleep(20ms) 再加编码耗时，在 MT8516 上实际节拍慢于实时，
+/// 提示音会周期性欠载、被播放线程补静音，听感就是“卡”。
+const WAKE_ACK_PREFILL_CHUNKS: usize = 4;
 
 /// 云端音乐 MCP 通过 `self.music.play_url` 下发的播放请求。
 #[derive(Debug, Clone)]
@@ -130,10 +138,9 @@ pub struct AudioBridge {
     _audio_system: AudioSystem,
     play_tx: mpsc::Sender<PlayPacket>,
     play_epoch: Arc<AtomicU64>,
+    playback_end_ms: Arc<AtomicU64>,
     local_vad_enabled: Arc<AtomicBool>,
     barge_in_mode: Arc<AtomicBool>,
-    opus_sample_rate: u32,
-    opus_bitrate: i32,
     wake_ack_index: AtomicU64,
 }
 
@@ -166,6 +173,7 @@ impl AudioBridge {
         let (cap_tx, mut cap_rx) = mpsc::channel::<AudioCaptureEvent>(200);
         let (play_tx, play_rx) = mpsc::channel::<PlayPacket>(100);
         let play_epoch = Arc::new(AtomicU64::new(0));
+        let playback_end_ms = Arc::new(AtomicU64::new(0));
         let local_vad_enabled = Arc::new(AtomicBool::new(false));
         let barge_in_mode = Arc::new(AtomicBool::new(false));
 
@@ -347,6 +355,7 @@ impl AudioBridge {
             cap_tx,
             play_rx,
             play_epoch.clone(),
+            playback_end_ms.clone(),
             config.wakeword.clone(),
         )?;
 
@@ -368,10 +377,9 @@ impl AudioBridge {
             _audio_system: audio_system,
             play_tx,
             play_epoch,
+            playback_end_ms,
             local_vad_enabled,
             barge_in_mode,
-            opus_sample_rate: PLAYBACK_OPUS_SAMPLE_RATE,
-            opus_bitrate: audio_config.opus_bitrate,
             wake_ack_index: AtomicU64::new(0),
         })
     }
@@ -396,8 +404,8 @@ impl AudioBridge {
         } else {
             WAKE_ACK_2_PCM
         };
-        let samples = (pcm.len() / 2) as u64;
-        (samples * 1000 + WAKE_ACK_SAMPLE_RATE as u64 - 1) / WAKE_ACK_SAMPLE_RATE as u64
+        let frames = (pcm.len() / (2 * WAKE_ACK_CHANNELS as usize)) as u64;
+        (frames * 1000 + WAKE_ACK_SAMPLE_RATE as u64 - 1) / WAKE_ACK_SAMPLE_RATE as u64
     }
 
     /// 打断当前正在播放的 TTS：递增播放 epoch，播放线程会立刻丢弃旧队列包并清空 ALSA 缓冲。
@@ -406,59 +414,63 @@ impl AudioBridge {
         log::info!("Local playback flushed for barge-in (epoch={})", epoch);
     }
 
+    /// 本地 ALSA 里是否仍有尚未播完的音频（含 TTS 尾音/提示音/音乐）。
+    pub fn is_playback_busy(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        now < self.playback_end_ms.load(Ordering::SeqCst)
+    }
+
     /// 播放本地唤醒提示音（“我在，你说”/“你好主人”轮播），不依赖云端 TTS。
     ///
-    /// 必须按 20ms 节拍逐包写入播放队列，不能一次把整段提示音包灌进 ALSA：
-    /// 实测一次性灌入会把 ALSA 队列堆到 32k 帧（约 0.68s），播放参考与麦克风回声
-    /// 时序错位，libace 的硬件参考 AEC 在提示音期间几乎失效，云端会把提示音识别成用户说话。
-    /// 改成分帧发送后，播放队列深度与云端流式 TTS 相同，AEC 能正常抵消提示音。
+    /// 直接发送 48kHz 立体声 PCM 分片，不在实时线程里做 Opus 编码或重采样。
+    /// 先预灌 80ms 再按绝对时间轴节拍发送，保证 ALSA 队列水位稳定高于播放线程的
+    /// 30ms keepalive 阈值，避免欠载补静音造成的卡顿；同时保持低延迟，AEC 仍能
+    /// 根据 snd_pcm_delay() 的 ahead_frames 正确对齐提示音参考。
     pub async fn play_wake_ack(&self) {
         let slot = self.wake_ack_index.fetch_add(1, Ordering::SeqCst);
         let pcm = if slot % 2 == 0 { WAKE_ACK_1_PCM } else { WAKE_ACK_2_PCM };
         log::info!("Wake prompt voice #{} ({} bytes)", slot % 2 + 1, pcm.len());
         let play_tx = self.play_tx.clone();
-        let opus_sample_rate = self.opus_sample_rate;
-        let opus_bitrate = self.opus_bitrate;
-        let epoch = self.play_epoch.load(Ordering::SeqCst);
+        let play_epoch = self.play_epoch.clone();
+        let epoch = play_epoch.load(Ordering::SeqCst);
         let spawned = std::thread::Builder::new()
             .name("wake-ack-pacer".into())
             .spawn(move || {
-                let mut encoder = match OpusEncoder::new(
-                    WAKE_ACK_SAMPLE_RATE,
-                    1,
-                    20,
-                    opus_sample_rate,
-                    1,
-                    opus_bitrate,
-                ) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        log::warn!("唤醒应答语音编码器初始化失败: {}", e);
+                let frames_per_chunk =
+                    (WAKE_ACK_SAMPLE_RATE as usize * WAKE_ACK_CHUNK_MS as usize / 1000).max(1);
+                let bytes_per_chunk = frames_per_chunk * WAKE_ACK_CHANNELS as usize * 2;
+                let started = Instant::now();
+                for (idx, chunk) in pcm.chunks(bytes_per_chunk).enumerate() {
+                    if idx >= WAKE_ACK_PREFILL_CHUNKS {
+                        let deadline = started
+                            + Duration::from_millis(idx as u64 * WAKE_ACK_CHUNK_MS);
+                        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                    if play_epoch.load(Ordering::SeqCst) != epoch {
+                        log::info!("Wake prompt interrupted by newer playback epoch");
                         return;
                     }
-                };
-                let frame_len = encoder.input_frame_samples().max(1);
-                let bytes_per_frame = frame_len * 2;
-                for chunk in pcm.chunks(bytes_per_frame) {
-                    let mut pcm = vec![0i16; frame_len];
-                    for (i, pair) in chunk.chunks_exact(2).enumerate() {
-                        pcm[i] = i16::from_le_bytes([pair[0], pair[1]]);
+                    let mut samples = Vec::with_capacity(chunk.len() / 2);
+                    for pair in chunk.chunks_exact(2) {
+                        samples.push(i16::from_le_bytes([pair[0], pair[1]]));
                     }
-                    match encoder.encode(&pcm) {
-                        Ok(data) if !data.is_empty() => {
-                            let packet = PlayPacket { epoch, payload: PlayPayload::Opus(data) };
-                            if play_tx.blocking_send(packet).is_err() {
-                                log::warn!("播放唤醒应答语音失败: 播放队列已关闭");
-                                return;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            log::warn!("唤醒应答语音编码失败: {}", e);
-                        }
+                    let packet = PlayPacket {
+                        epoch,
+                        payload: PlayPayload::Pcm {
+                            samples,
+                            sample_rate: WAKE_ACK_SAMPLE_RATE,
+                            channels: WAKE_ACK_CHANNELS,
+                        },
+                    };
+                    if play_tx.blocking_send(packet).is_err() {
+                        log::warn!("播放唤醒应答语音失败: 播放队列已关闭");
+                        return;
                     }
-                    // 20ms/包节拍发送，保持 ALSA 队列水位与实时 TTS 流一致。
-                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             });
         if let Err(e) = spawned {
