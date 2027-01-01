@@ -173,6 +173,36 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     LAST_SGP_AT.store(now_ms, Ordering::Relaxed);
+
+    // 完整原厂链路：status==0 的回调就是原厂前端（波束/AEC/NS/AGC）处理后的
+    // 16k 单声道 S16_LE PCM（约 32ms/1024B）。这里原样转交给 Opus 上传线程，
+    // 不再做自研选通道或自适应增益放大。
+    let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) };
+    let samples = bytes.len() / 2;
+    if samples == 0 {
+        return;
+    }
+    let mut sq = 0f64;
+    for pair in bytes[..samples * 2].chunks_exact(2) {
+        let v = i16::from_le_bytes([pair[0], pair[1]]) as f64;
+        sq += v * v;
+    }
+    let rms = (sq / samples as f64).sqrt() as f32;
+    if let Ok(guard) = channels_cell().lock() {
+        if let Some(ch) = guard.as_ref() {
+            match ch.sgp_tx.try_send(SgpChunk { bytes: bytes[..samples * 2].to_vec(), raw_rms: rms }) {
+                Ok(_) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let d = DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if d <= 3 || d % 100 == 0 {
+                        log::warn!("[wku] cb_sgp 编码队列已满，丢弃一块 len={} (累计 {})", len, d);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 /// 当前是否处于 wku 的 SGP 上传窗口（最近 300ms 内收到过 status=0 的 SGP）。
@@ -253,7 +283,12 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16], ref_rms: f32) {
         // 实测夜间底噪 ~70~95 RMS：门限压低到 140/210，安静说话的 160~250 也能拉满增益。
         ((floor * 1.50).max(140.0), (floor * 2.00).max(210.0))
     };
-    let gain = if gain_level <= gate_low {
+    // 播放期间不再放大 AEC 残余：即使 ERLE 27dB，TTS 残余仍有 ~200 RMS，
+    // 乘 16 倍会变成 3000+ RMS，和用户说话一样响，云端 ASR 就会识别成用户插话。
+    // 保持原始电平（1x），真插话时用户 raw clean 本身就有几百~几千 RMS。
+    let gain = if playing {
+        1.0
+    } else if gain_level <= gate_low {
         1.0
     } else if gain_level >= gate_high {
         UPLOAD_SPEECH_GAIN
@@ -276,7 +311,13 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16], ref_rms: f32) {
         if let Some(ch) = guard.as_ref() {
             match ch.sgp_tx.try_send(SgpChunk { bytes, raw_rms: rms }) {
                 Ok(_) => {}
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 3 || n % 100 == 0 {
+                        log::warn!("[sgp] 上行队列满，丢弃新帧 (累计 {})", n);
+                    }
+                }
                 Err(_) => {}
             }
         }

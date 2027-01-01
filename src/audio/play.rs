@@ -226,24 +226,12 @@ pub fn play_thread(
                                 silence_since_audio = false;
                             }
                             let raw_delay = pcm.delay().unwrap_or(0).max(0) as usize;
-                            // ALSA 在 xrun 恢复后的首包有时会把整个硬件缓冲（实测 32401 帧≈675ms）
-                            // 当作 delay 返回，若直接用于参考排期，AEC 参考会晚 0.6 秒才出现，
-                            // 唤醒提示音前 300ms 的“我在”就完全没被抵消，被云端 STT 识别并抢答。
-                            // 正常播放时 delay 约 2700~3100 帧（~60ms），超过 100ms 一律视为异常，
-                            // 回退到实测正常的 60ms 名义延迟。
-                            let nominal_delay = actual_rate as usize * 60 / 1000;
-                            let delay_frames = if raw_delay > actual_rate as usize * 200 / 1000 {
-                                if ref_packets == 0 || ref_packets % 100 == 0 {
-                                    log::warn!(
-                                        "异常 ALSA delay_frames={}（>200ms），按名义延迟 {} 帧排期 AEC 参考",
-                                        raw_delay,
-                                        nominal_delay
-                                    );
-                                }
-                                nominal_delay
-                            } else {
-                                raw_delay
-                            };
+                            // 必须使用真实的 ALSA 排队延迟。TTS 是整句下发，写入速度远快于
+                            // 实时播放，snd_pcm_delay() 会短时达到 10000+ 帧（200ms+）；这是
+                            // 真实排队时长，不是异常。此前把 >200ms 一律钳成 60ms 名义延迟，
+                            // 导致 AEC 参考提前约 160ms，ERLE 从 27dB 掉到 8~13dB，残余回声
+                            // 又被上行增益放大，云端就把 TTS 当成用户说话（自问自答）。
+                            let delay_frames = raw_delay;
                             let ahead_frames = delay_frames.saturating_sub(frames_written - ref_from_frame);
                             let played_frames = frames_written - ref_from_frame;
                             let from_sample = ref_from_frame * actual_channels as usize;

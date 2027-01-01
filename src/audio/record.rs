@@ -704,10 +704,12 @@ pub fn record_thread_wku(
             }
         }
         for ff in 0..OUT_FRAMES {
-            // 原厂 merge 输出布局是 [mic0, mic1, refL, refR]；这里 ch0/ch1 用 AEC 后的
-            // 干净双麦，ch2/ch3 仍带参考以保持 4ch 输入布局。
-            out[ff * CAP_CH] = clean_l[ff];
-            out[ff * CAP_CH + 1] = clean_r[ff];
+            // 完整原厂链路：把原始双麦和播放参考直接送入原厂 wku/libace 前端，
+            // 由原厂引擎内部完成波束形成 + AEC + 降噪 + AGC，并直接使用它的
+            // cb_sgp 输出作为上行 PCM；这里不能再喂 libaiengine 预处理的 clean，
+            // 否则原厂前端会把 clean 当回声做二次相减。
+            out[ff * CAP_CH] = mic_l[ff];
+            out[ff * CAP_CH + 1] = mic_r[ff];
             out[ff * CAP_CH + 2] = ref_buf[ff];
             out[ff * CAP_CH + 3] = ref_buf[ff];
         }
@@ -718,16 +720,8 @@ pub fn record_thread_wku(
                 log::warn!("wku_feed 返回 {} (累计 {})", rc, feed_errors);
             }
         }
-        // 云端上行不再取 wku 的 SGP 输出：wku 内部还会做二次 AEC/波束处理，
-        // 会把已由 libaiengine 消过回声的 clean 再减一次，既漏提示音又吃人声。
-        // 上传窗口由 wku 的 status=0 SGP 回调计时打开，窗内直接上行 AEC clean。
-        // 始终把 AEC clean 送给上行编码线程：realtime 模式需要连续流，
-        // 且由控制器按状态决定是否上传，不再依赖 wku 的 SGP 窗口。
-        // 把当前播放参考能量一并传入，播放期间采用更严格的增益门限，避免放大残余回声。
-        let ref_chunk_rms = (ref_buf.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
-            / OUT_FRAMES as f64)
-            .sqrt() as f32;
-        crate::wku::send_clean_pcm(&clean_l, &clean_r, ref_chunk_rms);
+        // 上行改回完整原厂链路：不在这里传 clean_l，也不用自研增益；
+        // 原厂 wku 前端处理后的 cb_sgp PCM 会在 on_sgp 中直接送编码/上传线程。
         total_out_frames += OUT_FRAMES as u64;
         hist_mic.extend_from_slice(&mic_l);
         hist_ref.extend_from_slice(&ref_buf);

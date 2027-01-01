@@ -160,7 +160,7 @@ impl AudioBridge {
 
         // 原厂 wku 回调出口：唤醒/本地控制词走 wake_tx，实时 SGP PCM 走编码线程。
         if config.wakeword.enabled {
-            let (sgp_tx, sgp_rx) = std::sync::mpsc::sync_channel::<crate::wku::SgpChunk>(64);
+            let (sgp_tx, sgp_rx) = std::sync::mpsc::sync_channel::<crate::wku::SgpChunk>(256);
             crate::wku::install_channels(wake_tx, sgp_tx);
             let sgp_cap_tx = cap_tx.clone();
             let opus_rate = audio_config.opus_sample_rate;
