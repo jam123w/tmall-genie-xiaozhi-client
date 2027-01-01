@@ -197,6 +197,8 @@ static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 const UPLOAD_SPEECH_GAIN: f32 = 12.0;
 /// 噪声底估计（RMS*10 存成整数），只在安静帧上缓慢更新。
 static UPLOAD_NOISE_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1400);
+/// 平滑后的信号电平（RMS*10）：单帧瞬态噪声不会触发语音增益，持续人声约 100ms 内拉满。
+static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1400);
 /// 最近一个 32ms 块在增益前的 clean 能量（仅供诊断/兼容）。
 static LAST_CLEAN_RAW_RMS_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -223,24 +225,30 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
     use std::sync::atomic::Ordering;
     LAST_CLEAN_RAW_RMS_X10.store((rms * 10.0) as u32, Ordering::Relaxed);
 
-    // 自适应噪声底：安静/略高于底噪时缓慢跟随；明显高于底噪的语音不拉高底噪。
+    // 平滑电平：偶尔一帧 280 的噪声脉冲只会让平滑值到 ~184，不会直接 12x 放大；
+    // 持续说话 3~5 帧后才进入高增益。
+    let mut level = UPLOAD_LEVEL_X10.load(Ordering::Relaxed) as f32 / 10.0;
+    level = level * 0.70 + rms * 0.30;
+    UPLOAD_LEVEL_X10.store((level * 10.0) as u32, Ordering::Relaxed);
+
+    // 自适应噪声底：只在平滑电平接近底噪时缓慢跟随，人声不拉高底噪。
     let mut floor = UPLOAD_NOISE_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
-    if rms < floor * 1.35 {
-        floor = floor * 0.98 + rms * 0.02;
-    } else if rms < floor * 1.6 {
-        floor = floor * 0.995 + rms * 0.005;
+    if level < floor * 1.40 {
+        floor = floor * 0.98 + level * 0.02;
+    } else if level < floor * 1.80 {
+        floor = floor * 0.997 + level * 0.003;
     }
     floor = floor.clamp(60.0, 240.0);
     UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
 
-    let gate_low = (floor * 1.30).max(150.0);
-    let gate_high = (floor * 1.65).max(210.0);
-    let gain = if rms <= gate_low {
+    let gate_low = (floor * 1.35).max(160.0);
+    let gate_high = (floor * 1.80).max(230.0);
+    let gain = if level <= gate_low {
         1.0
-    } else if rms >= gate_high {
+    } else if level >= gate_high {
         UPLOAD_SPEECH_GAIN
     } else {
-        let t = (rms - gate_low) / (gate_high - gate_low);
+        let t = (level - gate_low) / (gate_high - gate_low);
         1.0 + (UPLOAD_SPEECH_GAIN - 1.0) * t
     };
     let mut bytes = Vec::with_capacity(n * 2);
