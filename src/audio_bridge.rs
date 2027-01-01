@@ -221,9 +221,6 @@ impl AudioBridge {
                     // 进入打断监听后先屏蔽一小段：TTS 开始瞬间队列里还可能有用户上一句话的尾音，
                     // 且刚开播时播放参考尚未稳定，立即判打断会导致每次播报刚开头就被自己掐断。
                     let mut barge_arm_at: Option<std::time::Instant> = None;
-                    // 诊断：把进编码器的 16k SGP PCM 落盘（最多 6MB≈3 分钟），用于排查识别不准。
-                    let mut dump = std::fs::File::create("/tmp/sgp_app.pcm").ok();
-                    let mut dumped: usize = 0;
                     let mut sgp_msgs: u64 = 0;
                     let mut sgp_sq: f64 = 0.0;
                     let mut sgp_n: u64 = 0;
@@ -248,15 +245,6 @@ impl AudioBridge {
                                 continue;
                             } else {
                                 barge_arm_at = None;
-                            }
-                        }
-                        if let Some(f) = dump.as_mut() {
-                            if dumped + bytes.len() <= 24_000_000 {
-                                use std::io::Write;
-                                let _ = f.write_all(&bytes);
-                                dumped += bytes.len();
-                            } else {
-                                dump = None;
                             }
                         }
                         let chunk_n = (bytes.len() / 2) as u64;
@@ -636,6 +624,8 @@ fn music_temp_path(epoch: u64) -> std::path::PathBuf {
 }
 
 fn cleanup_stale_music_temps() {
+    // 清理旧版本调试落盘的 SGP 音频文件，避免占用 /tmp(tmpfs) 内存。
+    let _ = std::fs::remove_file("/tmp/sgp_app.pcm");
     let dir = music_temp_dir();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
