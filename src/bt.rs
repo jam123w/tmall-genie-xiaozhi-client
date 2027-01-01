@@ -10,6 +10,8 @@ unsafe extern "C" {
     fn bt_shim_set_enabled(on: c_int) -> c_int;
     fn bt_shim_enter_pairing_mode() -> c_int;
     fn bt_shim_get_power_status(out: *mut u8) -> c_int;
+    fn bt_shim_query_power() -> c_int;
+    fn bt_shim_query_mode() -> c_int;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,27 +52,50 @@ pub fn prewarm() {
 pub fn execute(cmd: BluetoothCommand) -> Result<(), String> {
     // 预热尚未完成时也可在这里补齐初始化。
     let _ = unsafe { bt_shim_init() };
-    match cmd {
+    let before_power = unsafe { bt_shim_query_power() };
+    let before_mode = unsafe { bt_shim_query_mode() };
+    log::info!(
+        "Bluetooth state before '{}': power={}, mode={}",
+        cmd.label(),
+        before_power,
+        before_mode
+    );
+    let result = match cmd {
         BluetoothCommand::On => {
             let rc = unsafe { bt_shim_set_enabled(1) };
             if rc != 0 {
-                return Err(rc_message("bluetooth on", rc));
+                Err(rc_message("bluetooth on", rc))
+            } else {
+                Ok(())
             }
         }
         BluetoothCommand::Off => {
             let rc = unsafe { bt_shim_set_enabled(0) };
             if rc != 0 {
-                return Err(rc_message("bluetooth off", rc));
+                Err(rc_message("bluetooth off", rc))
+            } else {
+                Ok(())
             }
         }
         BluetoothCommand::Pairing => {
             let rc = unsafe { bt_shim_enter_pairing_mode() };
             if rc != 0 {
-                return Err(rc_message("bluetooth pairing mode", rc));
+                Err(rc_message("bluetooth pairing mode", rc))
+            } else {
+                Ok(())
             }
         }
-    }
-    Ok(())
+    };
+    let after_power = unsafe { bt_shim_query_power() };
+    let after_mode = unsafe { bt_shim_query_mode() };
+    log::info!(
+        "Bluetooth state after '{}': power={}, mode={}, result={:?}",
+        cmd.label(),
+        after_power,
+        after_mode,
+        result
+    );
+    result
 }
 
 /// 查询当前电源状态（0/1），用于调试日志或后续 MCP 工具。

@@ -169,13 +169,17 @@ pub fn play_thread(
     let mut last_epoch: u64 = play_epoch.load(Ordering::SeqCst);
     let mut ref_packets: u64 = 0;
     let mut ref_frames: u64 = 0;
-    // 播放保持器：网络 TTS 包迟到或句间停顿时，用 20ms 静音帧填满 ALSA 缓冲，
-    // 避免硬件欠载进入 XRUN（EPIPE）后 prepare 清空队列导致回答断断续续。
-    // 保持约 60ms 水位：网络 TTS 包偶发迟到时可以吸收抖动，避免欠载插静音造成
-    // 听感卡顿；AEC 参考已按真实 snd_pcm_delay() 对齐，可以安全接受这段缓冲延迟。
+    // 防欠载保持器：只在真的空闲/尾音将尽时补极少量静音，不能把水位维持在
+    // 帧长度附近。旧实现维持 60ms 水位，而云端 Opus 恰好是 60ms/帧、本地提示音
+    // 是 20ms/片，结果每一帧播放队列降到阈值以下就被塞入 10ms 静音，听感就是
+    // 整段怪异的“卡卡着”。现在阈值降到 20ms，仅在真正将要欠载时垫一下。
     let silence_frames = (actual_rate / 100).max(1) as usize; // 10ms
     let silence_pcm: Vec<i16> = vec![0i16; silence_frames * actual_channels as usize];
-    let keepalive_target = (actual_rate as usize * 6 / 100).max(silence_frames); // 60ms 水位
+    let keepalive_target = (actual_rate as usize * 2 / 100).max(silence_frames); // 20ms 水位
+    // Opus TTS 首包前预灌 120ms 静音作为抖动缓冲：之后每 60ms 到达一帧时 ALSA
+    // 队列仍有一百余毫秒余量，正常网络抖动不会再触发静音插入；首包解码后按
+    // 真实 snd_pcm_delay() 重锚 AEC 参考，120ms 的排队延迟会被正确计入。
+    let opus_prefill_target = (actual_rate as usize * 12 / 100).max(silence_frames); // 120ms
     // 静音帧只用于喂 ALSA 防止欠载，不写入 AEC 参考时间线；真正有 TTS 音频到达时
     // 以该包的真实 ALSA delay 重新锚定参考，避免长时间补静音造成参考漂移/错位。
     let mut silence_since_audio = false;
@@ -249,6 +253,7 @@ pub fn play_thread(
                 if packet.epoch != current_epoch {
                     continue;
                 }
+                let is_opus = matches!(&packet.payload, PlayPayload::Opus(_));
                 let decode_result = match packet.payload {
                     PlayPayload::Opus(data) => decoder.decode(&data),
                     PlayPayload::Pcm {
@@ -295,6 +300,44 @@ pub fn play_thread(
                                     .clamp(i16::MIN as f32, i16::MAX as f32)
                                     as i16;
                             }
+                        }
+                        // 新的 Opus 播放段开始前预灌抖动缓冲，避免 60ms 帧间等待期间
+                        // 被 keepalive 插入静音造成卡顿。PCM 提示音/音乐自身成串入队，
+                        // 不需要也不能加这个预灌（否则会增加提示音起播延迟）。
+                        if is_opus && silence_since_audio {
+                            let mut delay_now = pcm.delay().unwrap_or(0).max(0) as usize;
+                            let ch = actual_channels as usize;
+                            let mut guard = 0usize;
+                            while delay_now < opus_prefill_target && guard < 64 {
+                                guard += 1;
+                                let mut written = 0usize;
+                                let mut retries = 0u32;
+                                while written < silence_frames {
+                                    let off = written * ch;
+                                    match io.writei(&silence_pcm[off..]) {
+                                        Ok(n) => {
+                                            written += n;
+                                            retries = 0;
+                                        }
+                                        Err(e) => {
+                                            log::warn!(
+                                                "ALSA prefill silence error: {}, recovering...",
+                                                e
+                                            );
+                                            retries += 1;
+                                            if pcm.prepare().is_err() || retries >= 3 {
+                                                break;
+                                            }
+                                            reference_tap.reset();
+                                        }
+                                    }
+                                }
+                                if written == 0 {
+                                    break;
+                                }
+                                delay_now = pcm.delay().unwrap_or(0).max(0) as usize;
+                            }
+                            silence_since_audio = true;
                         }
                         let total_frames = pcm_data.len() / actual_channels as usize;
                         // Write decoded PCM to ALSA with retry loop to handle

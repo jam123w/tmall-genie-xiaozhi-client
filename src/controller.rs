@@ -316,9 +316,11 @@ impl CoreController {
                 self.wake_verifying
             );
             return;
-        } else {
-            self.barge_in_pending = false;
         }
+        // 注意：普通 Idle 唤醒不要清掉 barge_in_pending。上一轮“退下”/蓝牙本地
+        // 命令已经把旧回合 abort，云端可能在我们再次唤醒、提示音正在播放时
+        // 才把旧回复的 tts start/音频送下来；必须一直拦到新一轮 STT 文本到达
+        // （STT 非本地命令分支里才清），否则旧 TTS 会和新提示音叠在一起卡顿。
         log::info!("Wake event received; opening listening session");
         self.ignore_server_tts = false;
         self.should_mute_mic = false;

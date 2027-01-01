@@ -4,7 +4,6 @@ use tokio::sync::mpsc;
 use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, PlayPacket, PlayPayload};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// 本地唤醒提示音（48kHz / 立体声 / s16le PCM）：
 /// 每次唤醒在“我在，你说”和“你好主人”两句之间轮流切换。
@@ -14,10 +13,9 @@ const WAKE_ACK_2_PCM: &[u8] = include_bytes!("../assets/wake_ack_2_48k.pcm");
 const WAKE_ACK_SAMPLE_RATE: u32 = 48000;
 const WAKE_ACK_CHANNELS: u16 = 2;
 const WAKE_ACK_CHUNK_MS: u64 = 20;
-/// 先预灌 80ms 到 ALSA，再按绝对时间轴 20ms/包节拍发送。
-/// 旧实现每包 sleep(20ms) 再加编码耗时，在 MT8516 上实际节拍慢于实时，
-/// 提示音会周期性欠载、被播放线程补静音，听感就是“卡”。
-const WAKE_ACK_PREFILL_CHUNKS: usize = 4;
+// 提示音不再按实时节拍慢慢喂：直接把最多 56 个 20ms 分片全部塞进队列，
+// 播放线程写入 682ms 的 ALSA 环形缓冲并自然阻塞限速，队列全程保持高水位，
+// 不会再因为 keepalive 在分片之间补静音造成“卡卡着”。
 
 /// 云端音乐 MCP 通过 `self.music.play_url` 下发的播放请求。
 #[derive(Debug, Clone)]
@@ -426,9 +424,8 @@ impl AudioBridge {
     /// 播放本地唤醒提示音（“我在，你说”/“你好主人”轮播），不依赖云端 TTS。
     ///
     /// 直接发送 48kHz 立体声 PCM 分片，不在实时线程里做 Opus 编码或重采样。
-    /// 先预灌 80ms 再按绝对时间轴节拍发送，保证 ALSA 队列水位稳定高于播放线程的
-    /// 30ms keepalive 阈值，避免欠载补静音造成的卡顿；同时保持低延迟，AEC 仍能
-    /// 根据 snd_pcm_delay() 的 ahead_frames 正确对齐提示音参考。
+    /// 全部分片一次性入队，ALSA 大缓冲 + 阻塞写自然限速，避免任何定时器抖动
+    /// 或 keepalive 静音插入到提示音中间。
     pub async fn play_wake_ack(&self) {
         let slot = self.wake_ack_index.fetch_add(1, Ordering::SeqCst);
         let pcm = if slot % 2 == 0 { WAKE_ACK_1_PCM } else { WAKE_ACK_2_PCM };
@@ -437,20 +434,12 @@ impl AudioBridge {
         let play_epoch = self.play_epoch.clone();
         let epoch = play_epoch.load(Ordering::SeqCst);
         let spawned = std::thread::Builder::new()
-            .name("wake-ack-pacer".into())
+            .name("wake-ack-sender".into())
             .spawn(move || {
                 let frames_per_chunk =
                     (WAKE_ACK_SAMPLE_RATE as usize * WAKE_ACK_CHUNK_MS as usize / 1000).max(1);
                 let bytes_per_chunk = frames_per_chunk * WAKE_ACK_CHANNELS as usize * 2;
-                let started = Instant::now();
-                for (idx, chunk) in pcm.chunks(bytes_per_chunk).enumerate() {
-                    if idx >= WAKE_ACK_PREFILL_CHUNKS {
-                        let deadline = started
-                            + Duration::from_millis(idx as u64 * WAKE_ACK_CHUNK_MS);
-                        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
-                            std::thread::sleep(wait);
-                        }
-                    }
+                for chunk in pcm.chunks(bytes_per_chunk) {
                     if play_epoch.load(Ordering::SeqCst) != epoch {
                         log::info!("Wake prompt interrupted by newer playback epoch");
                         return;
