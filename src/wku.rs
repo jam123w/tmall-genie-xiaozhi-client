@@ -218,9 +218,13 @@ static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 static UPLOAD_AGC_GAIN_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
 /// 播放期间 AEC 残余回声底噪（RMS*10），用于区分残余回声和真人插话/唤醒应答期间开口。
 static PLAY_ECHO_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900);
-/// 语音门控状态：hang 句内保持块数（8 块≈256ms），armed 是否处于一句话中。
+/// 语音门控状态：hang 句内保持块数（16 块≈512ms），armed 是否处于一句话中。
 static VOICE_HANG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static VOICE_ARMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 5 块≈160ms 平滑的快速包络（RMS*10），用于区分持续语音与环境噪声波动。
+static UPLOAD_FAST_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2400);
+/// 连续满足起始门限的块数（要求 4 块≈128ms 持续超门限，抑制瞬时噪声尖峰误触发）。
+static VOICE_START_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// 硬件麦克风增益模式：1=待机/播放/唤醒（PGA1/PGA2=52），2=聆听采集（PGA1/PGA2=80）。
 /// 注意不能直接写 mic_gain_set：驱动的 mic_gain_set 会把回声通道 PGA4 一并改成 24，
@@ -272,6 +276,8 @@ pub fn set_capture_high_gain(enabled: bool) {
     PLAY_ECHO_FLOOR_X10.store(900, Ordering::Relaxed);
     VOICE_HANG.store(0, Ordering::Relaxed);
     VOICE_ARMED.store(0, Ordering::Relaxed);
+    UPLOAD_FAST_X10.store(floor, Ordering::Relaxed);
+    VOICE_START_HITS.store(0, Ordering::Relaxed);
     log::info!(
         "[mic-gain] PGA1/PGA2_setting -> {} (high={}, ok={})",
         value,
@@ -324,6 +330,9 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     let mut level = UPLOAD_LEVEL_X10.load(Ordering::Relaxed) as f32 / 10.0;
     level = level * 0.70 + rms * 0.30;
     UPLOAD_LEVEL_X10.store((level * 10.0) as u32, Ordering::Relaxed);
+    let mut fast = UPLOAD_FAST_X10.load(Ordering::Relaxed) as f32 / 10.0;
+    fast = fast * 0.50 + rms * 0.50;
+    UPLOAD_FAST_X10.store((fast * 10.0) as u32, Ordering::Relaxed);
     let mut floor = UPLOAD_NOISE_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
     let gain = if playing {
         // 播放期间 libace 后 AEC 残余约 60~130 RMS，远低于真人正常说话（实测唤醒应答期间
@@ -353,32 +362,60 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
             next
         }
     } else {
-        // 非播放期：整句门控 + 句内平滑包络 AGC。
-        // 1) 现场环境底噪 1s 平均约 180~340，瞬时峰值可到 500+；只有峰值超过
-        //    max(1.9*底噪, 550) 才认为句子开始/继续，环境噪声永远输出 0.02 倍近静音。
-        // 2) 句子开始后不再逐块硬切，整句所有块都按同一平滑包络增益输出，保留语音波形和音节；
-        //    最后一个超门限块后保持 8 块≈256ms，然后回到近静音，给云端 VAD 明确停顿。
+        // 非播放期：基于 160ms 快速包络的双门限整句门控 + 句内平滑包络 AGC。
+        // v1.4.41 实测：正常说话 SGP 原始块 RMS 大多只有 300~500，瞬时门限 550 只在
+        // 个别响亮音节才打开，整句被切成 0.5s 碎片上传（抓包只有 0.5s 活动段），
+        // 云端只能识别出“明天不人去/嗯妈”这类碎片幻觉。
+        // 现在改用持续包络判断语音：环境底噪 1s 平均约 180~280，160ms 包络稳定在底噪附近；
+        // 说话时包络会持续超过 1.38×底噪（或单块明显尖峰>1.75×底噪），连续 4 块才起始；
+        // 句内只要包络仍高于 1.20×底噪或单块>1.55×底噪就续句，并保留 16 块≈512ms
+        // 拖尾，跨过音节/换气停顿，避免句子被硬切成碎片；句末拖尾结束回 0.02 近静音，
+        // 给云端 VAD 明确断句点。
         let hang0 = VOICE_HANG.load(Ordering::Relaxed);
         let mut floor_now = floor;
-        if hang0 == 0 && rms < floor_now * 1.80 {
-            floor_now = (floor_now * 0.90 + rms * 0.10).clamp(120.0, 450.0);
+        if hang0 == 0 && rms < floor_now * 1.50 {
+            floor_now = (floor_now * 0.95 + rms * 0.05).clamp(120.0, 360.0);
             floor = floor_now;
             UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
         }
-        let gate_high = (floor_now * 1.90).max(550.0);
+        let start_gate = (floor_now * 1.38).max(250.0);
+        let peak_gate = (floor_now * 1.75).max(360.0);
+        let hold_gate = (floor_now * 1.20).max(230.0);
+        let hold_peak = (floor_now * 1.55).max(310.0);
         let mut hang = hang0;
         let mut armed = VOICE_ARMED.load(Ordering::Relaxed) != 0;
-        if rms >= gate_high {
-            armed = true;
-            hang = 8;
-            VOICE_ARMED.store(1, Ordering::Relaxed);
-        } else if armed {
-            if hang > 0 {
+        let start_hit = fast >= start_gate || rms >= peak_gate;
+        if armed {
+            if fast >= hold_gate || rms >= hold_peak {
+                hang = 16;
+            } else if hang > 0 {
                 hang -= 1;
             }
             if hang == 0 {
                 armed = false;
                 VOICE_ARMED.store(0, Ordering::Relaxed);
+                VOICE_START_HITS.store(0, Ordering::Relaxed);
+                log::info!(
+                    "[gate] end rms={:.0} fast={:.0} floor={:.0}",
+                    rms, fast, floor_now
+                );
+            }
+        } else {
+            if start_hit {
+                let hits = VOICE_START_HITS.load(Ordering::Relaxed) + 1;
+                VOICE_START_HITS.store(hits, Ordering::Relaxed);
+                if hits >= 4 {
+                    armed = true;
+                    hang = 16;
+                    VOICE_ARMED.store(1, Ordering::Relaxed);
+                    VOICE_START_HITS.store(0, Ordering::Relaxed);
+                    log::info!(
+                        "[gate] start rms={:.0} fast={:.0} floor={:.0}",
+                        rms, fast, floor_now
+                    );
+                }
+            } else {
+                VOICE_START_HITS.store(0, Ordering::Relaxed);
             }
         }
         VOICE_HANG.store(hang, Ordering::Relaxed);
