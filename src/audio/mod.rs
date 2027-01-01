@@ -9,6 +9,7 @@ mod alsa_device;
 mod audio_system;
 pub(crate) mod echo_ref;
 mod echo_supp;
+mod factory_aec;
 mod frontend;
 mod opus_codec;
 mod play;

@@ -395,6 +395,125 @@ fn estimate_echo_lag(mic: &[i16], reference: &[i16]) -> (i32, f64, f64) {
     ((best_lag * 16) as i32, best_corr, corr0)
 }
 
+struct AdaptiveEchoPath {
+    aec_l: AdaptiveEchoCanceller,
+    aec_r: AdaptiveEchoCanceller,
+    supp_l: SpectralEchoSuppressor,
+    supp_r: SpectralEchoSuppressor,
+    echo_l: Vec<i16>,
+    echo_r: Vec<i16>,
+    supp_out_l: Vec<i16>,
+    supp_out_r: Vec<i16>,
+}
+
+impl AdaptiveEchoPath {
+    fn new() -> Self {
+        Self {
+            aec_l: AdaptiveEchoCanceller::new_left(Some(
+                "/data/xiaozhi/aec_model_l.bin".to_string(),
+            )),
+            aec_r: AdaptiveEchoCanceller::new_right(Some(
+                "/data/xiaozhi/aec_model_r.bin".to_string(),
+            )),
+            supp_l: SpectralEchoSuppressor::new(),
+            supp_r: SpectralEchoSuppressor::new(),
+            echo_l: vec![0i16; 512],
+            echo_r: vec![0i16; 512],
+            supp_out_l: vec![0i16; 512],
+            supp_out_r: vec![0i16; 512],
+        }
+    }
+
+    fn process(
+        &mut self,
+        mic_l: &[i16],
+        mic_r: &[i16],
+        reference: &[i16],
+        clean_l: &mut [i16],
+        clean_r: &mut [i16],
+    ) {
+        self.aec_l
+            .process(mic_l, reference, clean_l, &mut self.echo_l);
+        self.supp_l
+            .process(&*clean_l, &self.echo_l, &mut self.supp_out_l);
+        clean_l.copy_from_slice(&self.supp_out_l[..clean_l.len()]);
+
+        self.aec_r
+            .process(mic_r, reference, clean_r, &mut self.echo_r);
+        self.supp_r
+            .process(&*clean_r, &self.echo_r, &mut self.supp_out_r);
+        clean_r.copy_from_slice(&self.supp_out_r[..clean_r.len()]);
+    }
+}
+
+enum EchoProcessor {
+    Factory(super::factory_aec::FactoryAec),
+    Adaptive(AdaptiveEchoPath),
+}
+
+impl EchoProcessor {
+    fn new() -> Self {
+        match super::factory_aec::FactoryAec::new() {
+            Ok(aec) => Self::Factory(aec),
+            Err(e) => {
+                log::warn!("[aec-factory] 原厂 AEC 初始化失败，回退自研 NLMS: {:#}", e);
+                Self::Adaptive(AdaptiveEchoPath::new())
+            }
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Factory(_) => "factory-libaiengine",
+            Self::Adaptive(_) => "adaptive-nlms",
+        }
+    }
+
+    fn process(
+        &mut self,
+        mic_l: &[i16],
+        mic_r: &[i16],
+        reference: &[i16],
+        clean_l: &mut [i16],
+        clean_r: &mut [i16],
+    ) {
+        match self {
+            Self::Factory(aec) => aec.process(mic_l, mic_r, reference, clean_l, clean_r),
+            Self::Adaptive(p) => p.process(mic_l, mic_r, reference, clean_l, clean_r),
+        }
+    }
+
+    fn log_periodic(&mut self, mic_rms: f64, clean_rms: f64) {
+        match self {
+            Self::Factory(_) => {
+                let erle = if clean_rms > 1e-6 {
+                    20.0 * (mic_rms.max(1.0) / clean_rms).log10()
+                } else {
+                    99.0
+                };
+                log::info!(
+                    "[aec-factory] mic_rms={:.0} clean_rms={:.0} erle={:.1}dB",
+                    mic_rms,
+                    clean_rms,
+                    erle
+                );
+            }
+            Self::Adaptive(p) => {
+                log::info!(
+                    "[aec-nlms] lag={:.1}ms locked={} corr={:.3} wnorm={:.2} erle={:.1}dB",
+                    p.aec_l.lag_ms(),
+                    p.aec_l.lag_locked(),
+                    p.aec_l.last_corr(),
+                    p.aec_l.weight_norm(),
+                    p.aec_l.last_erle_db()
+                );
+                p.aec_l.save_if_dirty();
+                p.aec_r.save_if_dirty();
+            }
+        }
+    }
+}
+
 pub fn record_thread_wku(
     _config: &AudioConfig,
     wake_cfg: &crate::wakeword::WakeWordConfig,
@@ -453,26 +572,18 @@ pub fn record_thread_wku(
     let mut ch3_buf = vec![0i16; OUT_FRAMES];
     let mut clean_l = vec![0i16; OUT_FRAMES];
     let mut clean_r = vec![0i16; OUT_FRAMES];
-    let mut echo_l = vec![0i16; OUT_FRAMES];
-    let mut echo_r = vec![0i16; OUT_FRAMES];
     let mut aec_raw_l = vec![0i16; OUT_FRAMES];
     let mut aec_raw_r = vec![0i16; OUT_FRAMES];
-    let mut supp_l = SpectralEchoSuppressor::new();
-    let mut supp_r = SpectralEchoSuppressor::new();
-    let mut supp_out_l = vec![0i16; OUT_FRAMES];
-    let mut supp_out_r = vec![0i16; OUT_FRAMES];
-
-    // 原厂唤醒引擎本身不做回声消除；这里改用真正的线性自适应 AEC：
-    // 每路麦克风一个 16k/192 抽头 NLMS 滤波器，用经 ALSA delay 校准的播放参考
-    // 预测回声并从麦克风里扣掉，双讲（提示音期间用户插话）时自动冻结滤波，
-    // 保留用户人声；之后仅用一个很轻的残余回声谱抑制收尾。
-    let mut aec_l = AdaptiveEchoCanceller::new_left(Some("/data/xiaozhi/aec_model_l.bin".to_string()));
-    let mut aec_r = AdaptiveEchoCanceller::new_right(Some("/data/xiaozhi/aec_model_r.bin".to_string()));
+    // 原厂唤醒引擎本身不做回声消除。先尝试原厂 libaiengine AEC：
+    // input 4ch=[mic_l, mic_r, 0, ref]，输出两路消除后的麦克风信号。
+    // 如果原厂库/配置初始化失败，再回退到自研 NLMS + 残余谱抑制。
+    let mut echo = EchoProcessor::new();
 
     log::info!(
-        "WKU 采集已启动: device={} 严格每{}帧喂入 -> 24k->16k / 512帧 (Adaptive AEC=2mic/192tap, ref=playback)",
+        "WKU 采集已启动: device={} 严格每{}帧喂入 -> 24k->16k / 512帧 (echo_backend={}, ref=playback)",
         capture.device,
         RAW_FRAMES,
+        echo.name(),
     );
 
     let mut total_out_frames: u64 = 0;
@@ -538,16 +649,10 @@ pub fn record_thread_wku(
                 ch3_buf[ff] = (c3a + (c3b - c3a) * frac) as i16;
             }
         }
-        // 真正的声学回声消除：线性自适应滤波扣掉回声，残余谱抑制只清理残余。
-        aec_l.process(&mic_l, &ref_buf, &mut clean_l, &mut echo_l);
+        // 声学回声消除：默认使用原厂 AEC；初始化失败时回退自研 NLMS。
+        echo.process(&mic_l, &mic_r, &ref_buf, &mut clean_l, &mut clean_r);
         aec_raw_l.copy_from_slice(&clean_l);
-        supp_l.process(&clean_l, &echo_l, &mut supp_out_l);
-        clean_l.copy_from_slice(&supp_out_l);
-
-        aec_r.process(&mic_r, &ref_buf, &mut clean_r, &mut echo_r);
         aec_raw_r.copy_from_slice(&clean_r);
-        supp_r.process(&clean_r, &echo_r, &mut supp_out_r);
-        clean_r.copy_from_slice(&supp_out_r);
         // 诊断落盘（仅在首次出现明显播放参考时触发一次）
         if !diag_done {
             for ff in 0..OUT_FRAMES {
@@ -649,16 +754,7 @@ pub fn record_thread_wku(
                 acc_ref_peak,
                 total_out_frames
             );
-            log::info!(
-                "[aec-nlms] lag={:.1}ms locked={} corr={:.3} wnorm={:.2} erle={:.1}dB",
-                aec_l.lag_ms(),
-                aec_l.lag_locked(),
-                aec_l.last_corr(),
-                aec_l.weight_norm(),
-                aec_l.last_erle_db()
-            );
-            aec_l.save_if_dirty();
-            aec_r.save_if_dirty();
+            echo.log_periodic(r0, raw_rms);
             if rr > 200.0 && r0 > 200.0 && hist_mic.len() >= 16_000 {
                 let (lag, corr, corr0) = estimate_echo_lag(&hist_mic, &hist_ref);
                 log::info!(
