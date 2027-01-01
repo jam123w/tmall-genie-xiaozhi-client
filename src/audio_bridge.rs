@@ -529,7 +529,7 @@ impl AudioBridge {
         );
         tokio::spawn(async move {
             let temp_path = music_temp_path(epoch);
-            let mut file = match tokio::fs::File::create(&temp_path).await {
+            let file = match tokio::fs::File::create(&temp_path).await {
                 Ok(f) => f,
                 Err(e) => {
                     music_active_async.store(false, Ordering::SeqCst);
@@ -730,6 +730,17 @@ impl std::io::Read for GrowingFile {
         }
         self.pos += filled as u64;
         Ok(filled)
+    }
+}
+
+impl symphonia::core::io::MediaSource for GrowingFile {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        // 下载长度未知（文件仍在增长），不能提前返回当前部分长度误导探测。
+        None
     }
 }
 
