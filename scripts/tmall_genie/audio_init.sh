@@ -8,6 +8,12 @@ cset() {
     amixer -c "$CARD" cset name="$1" "$2" >/dev/null 2>&1
 }
 
+# 麦克风主通道 PGA 基线：待机唤醒/提示音播放期保持原厂 52（回声通道 PGA4 保持原厂 6，
+# 不要用 mic_gain_set：内核驱动会把 PGA4 一并改成 24）。客户端进入聆听采集窗口后再把
+# PGA1_setting / PGA2_setting 切到 80 提升正常距离说话电平，结束后切回 52。
+cset 'PGA1_setting' 52
+cset 'PGA2_setting' 52
+
 # Disconnect internal codec ADDA path (previous route caused capture feedback / buzzing)
 cset 'O03 I05 Switch' 0
 cset 'O04 I06 Switch' 0

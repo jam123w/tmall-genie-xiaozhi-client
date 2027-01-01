@@ -120,6 +120,20 @@ impl CoreController {
         let _ = self.state_tx.send(self.state);
     }
 
+    /// 同步硬件麦克风模拟增益：仅在聆听/连续对话采集窗口使用 PGA=80 高增益；
+    /// 待机唤醒和提示音/TTS 播放期保持原厂默认 PGA=52（保持唤醒灵敏度及播放参考 AEC 标定）。
+    fn sync_mic_gain(&self) {
+        let capture_window = self.listening_active
+            || self.followup_wait_until.is_some()
+            || self.followup_arm_at.is_some();
+        let busy = self.tts_playing
+            || self.should_mute_mic
+            || self.rejected_reply
+            || crate::buttons::is_mic_muted()
+            || crate::wku::is_hardware_playing();
+        crate::wku::set_capture_high_gain(capture_window && !busy);
+    }
+
     // 处理来自 NetLink 的事件
     pub async fn handle_net_event(&mut self, event: NetEvent) {
         match event {
@@ -879,6 +893,7 @@ impl CoreController {
     // 处理来自 AudioBridge 的事件
     pub async fn handle_audio_event(&mut self, event: AudioEvent) {
         self.clear_expired_rejection();
+        self.sync_mic_gain();
         match event {
             AudioEvent::SpeechStart => {
                 if self.is_realtime() {
@@ -947,12 +962,14 @@ impl CoreController {
                 }
             }
         }
+        self.sync_mic_gain();
     }
 
     /// 主循环 100ms 周期 tick：处理连续对话的延迟开窗与超时关窗。
     pub async fn tick(&mut self) {
         let now = Instant::now();
         self.clear_expired_rejection();
+        self.sync_mic_gain();
         if self.is_realtime() {
             // realtime 模式没有本地预录/本地 VAD/定时回 Idle，会话由云端控制。
             return;

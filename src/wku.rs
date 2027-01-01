@@ -169,6 +169,10 @@ pub fn note_hw_ref_rms(hw_ref_rms: f32) {
     }
 }
 
+pub fn is_hardware_playing() -> bool {
+    playback_active()
+}
+
 fn playback_active() -> bool {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -195,6 +199,58 @@ static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 static UPLOAD_AGC_GAIN_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
 /// 播放期间 AEC 残余回声底噪（RMS*10），用于区分残余回声和真人插话/唤醒应答期间开口。
 static PLAY_ECHO_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900);
+
+/// 硬件麦克风增益模式：0=未初始化，1=待机/播放/唤醒（PGA1/PGA2=52），2=聆听采集（PGA1/PGA2=80）。
+/// 注意不能直接写 mic_gain_set：驱动的 mic_gain_set 会把回声通道 PGA4 一并改成 24，
+/// 破坏原厂 AEC 参考增益；这里只写主麦 PGA1_setting / PGA2_setting，保持 PGA4=6 不变。
+static CAPTURE_GAIN_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// 切换主麦模拟 PGA 增益。52 是原厂默认值（保证唤醒灵敏度与播放期 AEC 标定不变），
+/// 80 是实测正常说话 SGP 电平约放大 4 倍（约 +12dB）的采样增益，仅在聆听/连续对话窗口启用。
+pub fn set_capture_high_gain(enabled: bool) {
+    use std::sync::atomic::Ordering;
+    let desired: u8 = if enabled { 2 } else { 1 };
+    if CAPTURE_GAIN_MODE.load(Ordering::Relaxed) == desired {
+        return;
+    }
+    let value = if enabled { "80" } else { "52" };
+    let mut ok = true;
+    for name in ["PGA1_setting", "PGA2_setting"] {
+        let arg = format!("name={}", name);
+        match std::process::Command::new("amixer")
+            .args(["-c", "0", "cset", &arg, value])
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                ok = false;
+                log::warn!(
+                    "[mic-gain] {} -> {} 失败: {}",
+                    name,
+                    value,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+            }
+            Err(e) => {
+                ok = false;
+                log::warn!("[mic-gain] 调用 amixer 设置 {} -> {} 失败: {}", name, value, e);
+            }
+        }
+    }
+    CAPTURE_GAIN_MODE.store(desired, Ordering::Relaxed);
+    // 输入增益切换后重置噪声底/AGC，避免沿用另一档位下的底噪导致把环境噪声拉满。
+    let floor = if enabled { 1900 } else { 450 };
+    UPLOAD_NOISE_FLOOR_X10.store(floor, Ordering::Relaxed);
+    UPLOAD_LEVEL_X10.store(floor, Ordering::Relaxed);
+    UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
+    PLAY_ECHO_FLOOR_X10.store(900, Ordering::Relaxed);
+    log::info!(
+        "[mic-gain] PGA1/PGA2_setting -> {} (high={}, ok={})",
+        value,
+        enabled,
+        ok
+    );
+}
 
 /// SGP 回调：status==0 是原厂 wku + libace 已完成波束形成/AEC/降噪后的
 /// 连续 16k 单声道 SGP PCM（每块约 1024 字节 = 512 样本 = 32ms）。
@@ -244,7 +300,7 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     } else if level < floor * 1.80 {
         floor = floor * 0.997 + level * 0.003;
     }
-    floor = floor.clamp(35.0, 200.0);
+    floor = floor.clamp(35.0, 300.0);
     UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
 
     let playing = playback_active();
@@ -279,8 +335,10 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
         // 用平滑电平与当前块电平的较大值估计信号强度：起音快，避免大声起音时仍套用旧增益。
         let sig = level.max(rms * 0.85);
         // 实测 SGP 底噪 ~35~60；轻声说话 1s RMS 约 100~150，正常说话 200~800。
-        let gate_low = (floor * 1.40).max(90.0);
-        let gate_high = (floor * 1.90).max(125.0);
+        // 高增益采集档下安静底噪约 170~210，正常说话约 300~560；
+        // 用 1.30/1.70 倍底噪作为过渡区，既不把底噪拉满，也能让正常音量进入完整 AGC。
+        let gate_low = (floor * 1.30).max(90.0);
+        let gate_high = (floor * 1.70).max(125.0);
         let desired = if sig <= gate_low {
             1.0
         } else {
