@@ -10,6 +10,12 @@ use super::opus_codec::OpusDecoder;
 use super::stream_decoder::StreamDecoder;
 use super::PlayPacket;
 
+/// 全局播放数字余量：播放链路（功放 +4dB、tas5751 75）下麦克风 ADC 已出现
+/// 削波，削波产生的非线性失真无法被线性 AEC 消除。这里对全部播放内容统一
+/// 乘 0.5（-6dB），写入 ALSA 的 PCM 与送 AEC 的参考同步衰减，不按提示音做
+/// 门控或压低，只保证扬声器/麦克风链路工作在线性区。
+const PLAYBACK_HEADROOM_GAIN: f32 = 0.5;
+
 /// Factory function: create a decoder based on the configured playback format.
 fn create_decoder(
     config: &AudioConfig,
@@ -98,9 +104,17 @@ pub fn play_thread(
                     last_epoch = packet.epoch;
                 }
                 match decoder.decode(&packet.data) {
-                    Ok(pcm_data) => {
+                    Ok(mut pcm_data) => {
                         if pcm_data.is_empty() {
                             continue;
+                        }
+                        if (PLAYBACK_HEADROOM_GAIN - 1.0).abs() > f32::EPSILON {
+                            for sample in pcm_data.iter_mut() {
+                                *sample = (*sample as f32 * PLAYBACK_HEADROOM_GAIN)
+                                    .round()
+                                    .clamp(i16::MIN as f32, i16::MAX as f32)
+                                    as i16;
+                            }
                         }
                         let total_frames = pcm_data.len() / actual_channels as usize;
                         // Write decoded PCM to ALSA with retry loop to handle
