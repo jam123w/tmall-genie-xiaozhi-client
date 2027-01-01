@@ -682,4 +682,3 @@ fn decode_mp3_and_stream(
     );
     Ok(())
 }
-}
