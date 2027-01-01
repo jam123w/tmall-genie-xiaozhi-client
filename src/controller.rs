@@ -271,6 +271,9 @@ impl CoreController {
         self.ignore_server_tts = false;
         self.should_mute_mic = false;
         self.listening_active = true;
+        // 本地应答即将出声：先按播放窗口留在 PGA=52，避免应答开头被高增益档破坏 AEC 标定。
+        crate::wku::mark_playback_now();
+        self.sync_mic_gain();
         // 原厂行为：唤醒瞬间就开流上传，“我在，你说”只并行播放，不屏蔽上传。
         // 回声由采集前级 AEC 用播放参考抵消；VAD/EOU 收尾由云端/本地状态机处理。
         self.followup_until = if self.is_realtime() { None } else { Some(Instant::now() + Duration::from_secs(15)) };
@@ -859,6 +862,10 @@ impl CoreController {
             self.followup_arm_at = None;
             self.followup_wait_until = None;
             self.preroll.clear();
+            // TTS 首包即将播放：立即标记播放窗口并把 PGA 切回 52，抢在出声前完成，
+            // 避免第一包被 PGA=80 放大后送进云端。
+            crate::wku::mark_playback_now();
+            self.sync_mic_gain();
         }
         if self.state != SystemState::Speaking {
             led::off();

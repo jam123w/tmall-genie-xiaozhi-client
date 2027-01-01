@@ -155,7 +155,20 @@ extern "C" fn on_wku(data: *const c_char, len: c_int, status: c_int) {
 /// 静默底噪约 20~30，TTS 播放时约 600~1300，刚停播的功放/尾音残留约 56~87。
 /// 上行增益用它判断播放窗口：播放期间不放大，只保留明显高于 AEC 残余的人声（插话）。
 const HW_REF_PLAY_THRESHOLD: f32 = 150.0;
+/// 硬件参考静音后仍按“播放中”保持的时长：覆盖功放/扬声器余音和 ALSA 尾帧，
+/// 避免 TTS 停止后立刻切回 PGA=80，把播放尾音放大成近端语音送进云端 STT。
+const PLAYBACK_HOLD_MS: u64 = 600;
 static PLAYBACK_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 软件侧已知即将/正在出声时（本地应答、TTS 首包）立即标记播放窗口，
+/// 保证播放前先把主麦 PGA 留在原厂 52，避免播放开头出现一次 80→52 的增益跳变。
+pub fn mark_playback_now() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    PLAYBACK_LAST_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub fn note_hw_ref_rms(hw_ref_rms: f32) {
     // 扬声器实际播放时 ch3 回环约 600~1300 RMS；播放停止后功放/尾音残留约 56~87 RMS。
@@ -179,7 +192,7 @@ fn playback_active() -> bool {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let last = PLAYBACK_LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
-    last != 0 && now_ms.saturating_sub(last) <= 200
+    last != 0 && now_ms.saturating_sub(last) <= PLAYBACK_HOLD_MS
 }
 
 /// 上行自适应噪声门 + 语音提升（与 v1.4.29 之前经过验证的上行增益逻辑一致，

@@ -386,42 +386,60 @@ impl AudioBridge {
     }
 
     /// 播放本地唤醒应答语音“我在，你说”，不依赖云端 TTS，唤醒后立刻能听到反馈。
+    ///
+    /// 必须按 20ms 节拍逐包写入播放队列，不能一次把整段 1s 的 Opus 包灌进 ALSA：
+    /// 实测一次性灌入会把 ALSA 队列堆到 32k 帧（约 0.68s），播放参考与麦克风回声
+    /// 时序错位，libace 的硬件参考 AEC 在应答期间几乎失效（SGP raw_rms≈1075，云端
+    /// 把应答识别成用户说话）。改成分帧发送后，播放队列深度与云端流式 TTS 相同，
+    /// 硬件参考 AEC 能像抵消 TTS 一样立即抵消唤醒应答。
     pub async fn play_wake_ack(&self) {
-        let mut encoder = match OpusEncoder::new(
-            WAKE_ACK_SAMPLE_RATE,
-            1,
-            20,
-            self.opus_sample_rate,
-            1,
-            self.opus_bitrate,
-        ) {
-            Ok(e) => e,
-            Err(e) => {
-                log::warn!("唤醒应答语音编码器初始化失败: {}", e);
-                return;
-            }
-        };
-        let frame_len = encoder.input_frame_samples().max(1);
-        let bytes_per_frame = frame_len * 2;
+        let play_tx = self.play_tx.clone();
+        let opus_sample_rate = self.opus_sample_rate;
+        let opus_bitrate = self.opus_bitrate;
         let epoch = self.play_epoch.load(Ordering::SeqCst);
-        for chunk in WAKE_ACK_PCM.chunks(bytes_per_frame) {
-            let mut pcm = vec![0i16; frame_len];
-            for (i, pair) in chunk.chunks_exact(2).enumerate() {
-                pcm[i] = i16::from_le_bytes([pair[0], pair[1]]);
-            }
-            match encoder.encode(&pcm) {
-                Ok(data) if !data.is_empty() => {
-                    let packet = PlayPacket { epoch, data };
-                    if self.play_tx.send(packet).await.is_err() {
-                        log::warn!("播放唤醒应答语音失败: 播放队列已关闭");
+        let spawned = std::thread::Builder::new()
+            .name("wake-ack-pacer".into())
+            .spawn(move || {
+                let mut encoder = match OpusEncoder::new(
+                    WAKE_ACK_SAMPLE_RATE,
+                    1,
+                    20,
+                    opus_sample_rate,
+                    1,
+                    opus_bitrate,
+                ) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        log::warn!("唤醒应答语音编码器初始化失败: {}", e);
                         return;
                     }
+                };
+                let frame_len = encoder.input_frame_samples().max(1);
+                let bytes_per_frame = frame_len * 2;
+                for chunk in WAKE_ACK_PCM.chunks(bytes_per_frame) {
+                    let mut pcm = vec![0i16; frame_len];
+                    for (i, pair) in chunk.chunks_exact(2).enumerate() {
+                        pcm[i] = i16::from_le_bytes([pair[0], pair[1]]);
+                    }
+                    match encoder.encode(&pcm) {
+                        Ok(data) if !data.is_empty() => {
+                            let packet = PlayPacket { epoch, data };
+                            if play_tx.blocking_send(packet).is_err() {
+                                log::warn!("播放唤醒应答语音失败: 播放队列已关闭");
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            log::warn!("唤醒应答语音编码失败: {}", e);
+                        }
+                    }
+                    // 20ms/包节拍发送，保持 ALSA 队列水位与实时 TTS 流一致。
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    log::warn!("唤醒应答语音编码失败: {}", e);
-                }
-            }
+            });
+        if let Err(e) = spawned {
+            log::warn!("唤醒应答播放线程创建失败: {}", e);
         }
     }
 
