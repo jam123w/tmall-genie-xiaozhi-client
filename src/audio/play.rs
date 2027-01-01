@@ -25,7 +25,7 @@ fn create_decoder(
     match config.stream_format.as_str() {
         "opus" => {
             let decoder = OpusDecoder::new(
-                config.opus_sample_rate,
+                config.playback_opus_sample_rate,
                 config.opus_channels,
                 alsa_rate,
                 alsa_channels,
@@ -76,7 +76,7 @@ pub fn play_thread(
         _period_size,
     );
 
-    let mut last_epoch: u64 = u64::MAX;
+    let mut last_epoch: u64 = play_epoch.load(Ordering::SeqCst);
     let mut ref_packets: u64 = 0;
     let mut ref_frames: u64 = 0;
     // 播放保持器：网络 TTS 包迟到或句间停顿时，用 20ms 静音帧填满 ALSA 缓冲，
@@ -93,6 +93,22 @@ pub fn play_thread(
     loop {
         if !running.load(Ordering::Relaxed) {
             break;
+        }
+        let current_epoch = play_epoch.load(Ordering::SeqCst);
+        // 打断/唤醒会让 epoch 递增；即使此刻没有新包到来，也要立刻停掉并清空
+        // ALSA 里已排队的旧 TTS，不能等下一包到达才处理（否则旧播报尾音会继续播出，
+        // 唤醒提示音也会排在旧缓冲后面发卡）。
+        if current_epoch != last_epoch {
+            reference_tap.reset();
+            silence_since_audio = false;
+            if let Err(e) = pcm.drop() {
+                log::warn!("Playback flush drop failed: {}", e);
+            }
+            if let Err(e) = pcm.prepare() {
+                log::warn!("Playback flush prepare failed: {}", e);
+            }
+            last_epoch = current_epoch;
+            log::info!("Playback flushed; switching to epoch {}", current_epoch);
         }
         let packet_opt = match opus_rx.try_recv() {
             Ok(p) => Some(p),
@@ -137,25 +153,9 @@ pub fn play_thread(
         {
             {
                 let packet = packet;
-                let current_epoch = play_epoch.load(Ordering::SeqCst);
                 // 丢弃已经被 flush 掉的旧 TTS 队列包，迅速停止旧播报。
                 if packet.epoch != current_epoch {
                     continue;
-                }
-                if packet.epoch != last_epoch {
-                    if last_epoch != u64::MAX {
-                        reference_tap.reset();
-                        silence_since_audio = false;
-                        // 清空 ALSA 里已写入但还没播完的旧缓冲，然后从新音频开始。
-                        if let Err(e) = pcm.prepare() {
-                            log::warn!("Playback flush prepare failed: {}", e);
-                        }
-                        log::info!(
-                            "Playback flushed; switching to epoch {}",
-                            current_epoch
-                        );
-                    }
-                    last_epoch = packet.epoch;
                 }
                 match decoder.decode(&packet.data) {
                     Ok(mut pcm_data) => {

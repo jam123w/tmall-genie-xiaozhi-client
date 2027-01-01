@@ -5,9 +5,13 @@ use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, Pla
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// 唤醒应答语音“我在，你说”（24kHz / 单声道 / s16le PCM，已裁掉开头静音）。
+/// 本地唤醒提示音“叮”（24kHz / 单声道 / s16le PCM）。
+/// 不再播放“我在，你说”语音，避免短促语音受链路重采样影响发闷发卡。
 const WAKE_ACK_PCM: &[u8] = include_bytes!("../assets/wake_ack.pcm");
 const WAKE_ACK_SAMPLE_RATE: u32 = 24000;
+/// 云端 TTS 与本地唤醒提示音实际都是 24kHz Opus；不能跟随 hello 上行改成 16kHz，
+/// 否则播放会先被降到 16kHz 再升到 48kHz，音色发闷/发卡。
+const PLAYBACK_OPUS_SAMPLE_RATE: u32 = 24_000;
 
 pub enum AudioEvent {
     AudioData(Vec<u8>),
@@ -139,6 +143,7 @@ impl AudioBridge {
             sample_rate: config.hello_sample_rate,
             channels: 2, // ALSA device typically 2 channels
             opus_sample_rate: config.hello_sample_rate,
+            playback_opus_sample_rate: PLAYBACK_OPUS_SAMPLE_RATE,
             opus_channels: config.hello_channels as u32,
             opus_bitrate: 64000,
             encode_frame_duration_ms: config.hello_frame_duration,
@@ -355,7 +360,7 @@ impl AudioBridge {
             play_epoch,
             local_vad_enabled,
             barge_in_mode,
-            opus_sample_rate: audio_config.opus_sample_rate,
+            opus_sample_rate: PLAYBACK_OPUS_SAMPLE_RATE,
             opus_bitrate: audio_config.opus_bitrate,
         })
     }
@@ -373,7 +378,7 @@ impl AudioBridge {
         self.barge_in_mode.store(enabled, Ordering::SeqCst);
     }
 
-    /// 唤醒应答语音的时长（毫秒），用于日志与诊断。
+    /// 唤醒提示音“叮”的时长（毫秒），用于日志与诊断。
     pub fn wake_ack_duration_ms() -> u64 {
         let samples = (WAKE_ACK_PCM.len() / 2) as u64;
         (samples * 1000 + WAKE_ACK_SAMPLE_RATE as u64 - 1) / WAKE_ACK_SAMPLE_RATE as u64
@@ -385,13 +390,12 @@ impl AudioBridge {
         log::info!("Local playback flushed for barge-in (epoch={})", epoch);
     }
 
-    /// 播放本地唤醒应答语音“我在，你说”，不依赖云端 TTS，唤醒后立刻能听到反馈。
+    /// 播放本地唤醒提示音“叮”，不依赖云端 TTS，唤醒后立刻能听到表示正在聆听。
     ///
-    /// 必须按 20ms 节拍逐包写入播放队列，不能一次把整段 1s 的 Opus 包灌进 ALSA：
+    /// 必须按 20ms 节拍逐包写入播放队列，不能一次把整段提示音包灌进 ALSA：
     /// 实测一次性灌入会把 ALSA 队列堆到 32k 帧（约 0.68s），播放参考与麦克风回声
-    /// 时序错位，libace 的硬件参考 AEC 在应答期间几乎失效（SGP raw_rms≈1075，云端
-    /// 把应答识别成用户说话）。改成分帧发送后，播放队列深度与云端流式 TTS 相同，
-    /// 硬件参考 AEC 能像抵消 TTS 一样立即抵消唤醒应答。
+    /// 时序错位，libace 的硬件参考 AEC 在提示音期间几乎失效，云端会把提示音识别成用户说话。
+    /// 改成分帧发送后，播放队列深度与云端流式 TTS 相同，AEC 能正常抵消提示音。
     pub async fn play_wake_ack(&self) {
         let play_tx = self.play_tx.clone();
         let opus_sample_rate = self.opus_sample_rate;

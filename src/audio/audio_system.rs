@@ -27,8 +27,10 @@ pub struct AudioConfig {
     pub sample_rate: u32,
     /// Desired ALSA channel count for capture
     pub channels: u32,
-    /// Opus codec sample rate (typically 24000)
+    /// Opus codec sample rate for uplink (hello sample rate, typically 16000)
     pub opus_sample_rate: u32,
+    /// Opus sample rate used for playback decode (server TTS / local prompt, typically 24000)
+    pub playback_opus_sample_rate: u32,
     /// Opus codec channel count (typically 1 for mono)
     pub opus_channels: u32,
     /// Opus bitrate in bits/s (e.g. 64000)
@@ -53,6 +55,7 @@ impl Default for AudioConfig {
             sample_rate: 24000,
             channels: 2,
             opus_sample_rate: 24000,
+            playback_opus_sample_rate: 24000,
             opus_channels: 1,
             opus_bitrate: 64000,
             encode_frame_duration_ms: 60,

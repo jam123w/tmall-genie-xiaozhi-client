@@ -287,7 +287,7 @@ impl CoreController {
         self.rejected_until = None;
         self.drop_tts_audio_until_start = false;
         log::info!(
-            "Wake ack local prompt {} ms; uploading starts immediately without suppression",
+            "Wake prompt tone {} ms; uploading starts immediately without suppression",
             AudioBridge::wake_ack_duration_ms()
         );
         self.upload_sent_count = 0;
