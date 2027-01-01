@@ -209,7 +209,7 @@ const UPLOAD_TARGET_RMS: f32 = 5000.0;
 const UPLOAD_MAX_GAIN: f32 = 12.0;
 /// 非语音段压低上传电平，让云端 VAD 明确看到静音；否则高增益档环境底噪被当成连续语音，
 /// 云端既不触发识别/不返回 STT，还会在长时间噪声里偶尔幻觉出“还我。”这种词导致自己出声。
-const UPLOAD_IDLE_GAIN: f32 = 0.30;
+const UPLOAD_IDLE_GAIN: f32 = 0.02;
 /// 噪声底估计（RMS*10 存成整数），只在安静帧上缓慢更新。
 static UPLOAD_NOISE_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(450);
 /// 平滑后的信号电平（RMS*10）。
@@ -218,6 +218,10 @@ static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 static UPLOAD_AGC_GAIN_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
 /// 播放期间 AEC 残余回声底噪（RMS*10），用于区分残余回声和真人插话/唤醒应答期间开口。
 static PLAY_ECHO_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900);
+/// 语音硬门控状态：onset 连续超门限块数，hang 句内保持块数（8 块≈256ms），armed 是否处于一句话中。
+static VOICE_ONSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static VOICE_HANG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static VOICE_ARMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// 硬件麦克风增益模式：1=待机/播放/唤醒（PGA1/PGA2=52），2=聆听采集（PGA1/PGA2=80）。
 /// 注意不能直接写 mic_gain_set：驱动的 mic_gain_set 会把回声通道 PGA4 一并改成 24，
@@ -267,6 +271,9 @@ pub fn set_capture_high_gain(enabled: bool) {
     UPLOAD_LEVEL_X10.store(floor, Ordering::Relaxed);
     UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
     PLAY_ECHO_FLOOR_X10.store(900, Ordering::Relaxed);
+    VOICE_ONSET.store(0, Ordering::Relaxed);
+    VOICE_HANG.store(0, Ordering::Relaxed);
+    VOICE_ARMED.store(0, Ordering::Relaxed);
     log::info!(
         "[mic-gain] PGA1/PGA2_setting -> {} (high={}, ok={})",
         value,
@@ -320,19 +327,6 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     level = level * 0.70 + rms * 0.30;
     UPLOAD_LEVEL_X10.store((level * 10.0) as u32, Ordering::Relaxed);
     let mut floor = UPLOAD_NOISE_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
-    if !playing {
-        // 用当前块 rms 跟底噪：环境噪声 200~340 RMS 时约 0.3~1s 内贴近；
-        // 语音块大多高于 1.6 倍底噪，只会让底噪极慢上移，不会把整句语音当底噪。
-        if rms < floor {
-            floor = floor * 0.90 + rms * 0.10;
-        } else if rms < floor * 1.25 {
-            floor = floor * 0.97 + rms * 0.03;
-        } else if rms < floor * 1.60 {
-            floor = floor * 0.997 + rms * 0.003;
-        }
-        floor = floor.clamp(120.0, 360.0);
-        UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
-    }
     let gain = if playing {
         // 播放期间 libace 后 AEC 残余约 60~130 RMS，远低于真人正常说话（实测唤醒应答期间
         // 正常音量说话约 180~400 RMS）。v1.4.32 把 180~420 几乎压掉，导致用户按正常习惯
@@ -361,33 +355,56 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
             next
         }
     } else {
-        // 直接用当前 32ms 块的 rms 判门限：不再用 0.7 慢平滑的 level 维持开门，
-        // 否则一句话结束后 0.5s 内仍会把底噪按高增益放大，云端 VAD 迟迟不判停顿。
-        let sig = rms;
-        // 实测高增益底噪 1s 平均 200~340；门限 1.45/1.85 倍底噪，
-        // 底噪 240 时约 348/444：常态噪声全部压到 0.3 倍，正常语音峰值 400+ 进入 AGC。
-        let gate_low = (floor * 1.45).max(90.0);
-        let gate_high = (floor * 1.85).max(125.0);
-        let desired = if sig <= gate_low {
-            UPLOAD_IDLE_GAIN
-        } else {
-            let t = ((sig - gate_low) / (gate_high - gate_low)).clamp(0.0, 1.0);
-            let gate_factor = t * t * (3.0 - 2.0 * t);
-            let agc = (UPLOAD_TARGET_RMS / sig.max(1.0)).clamp(1.0, UPLOAD_MAX_GAIN);
-            UPLOAD_IDLE_GAIN + (agc - UPLOAD_IDLE_GAIN) * gate_factor
-        };
-        let cur = UPLOAD_AGC_GAIN_X10.load(Ordering::Relaxed) as f32 / 10.0;
-        let next = if desired > cur {
-            // 快速起音，保留句首辅音
-            cur * 0.25 + desired * 0.75
-        } else {
-            // 快速闭合：句子结束后 2~3 个 32ms 块内把增益降回底噪档，
-            // 给云端 VAD 明确的停顿，避免把后续环境噪声一起上传导致不返回 STT。
-            cur * 0.30 + desired * 0.70
+        // 非播放期采用硬门控：环境噪声（实测唤醒后 1s 平均 280~400，瞬时峰值更高）
+        // 永远输出 0.02 倍近静音；只有连续 2 个 32ms 块超过高声门限才算进入一句话，
+        // 句内低于低声门限时输出 0.70 倍原始底噪（约 200 RMS）而不是放大，
+        // 句末 8 块≈256ms 后彻底回到近静音，给云端 VAD 明确的停顿。
+        let hang0 = VOICE_HANG.load(Ordering::Relaxed);
+        if hang0 == 0 {
+            if rms < floor {
+                floor = floor * 0.90 + rms * 0.10;
+            } else {
+                floor = floor * 0.95 + rms * 0.05;
+            }
+            floor = floor.clamp(120.0, 450.0);
+            UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
         }
-        .clamp(UPLOAD_IDLE_GAIN, UPLOAD_MAX_GAIN);
-        UPLOAD_AGC_GAIN_X10.store((next * 10.0) as u32, Ordering::Relaxed);
-        next
+        let gate_low = (floor * 1.30).max(300.0);
+        let gate_high = (floor * 1.60).max(450.0);
+        let mut hang = hang0;
+        let mut armed = VOICE_ARMED.load(Ordering::Relaxed) != 0;
+        if rms >= gate_high {
+            let onset = VOICE_ONSET.fetch_add(1, Ordering::Relaxed) + 1;
+            if onset >= 2 {
+                armed = true;
+                VOICE_ARMED.store(1, Ordering::Relaxed);
+            }
+        } else {
+            VOICE_ONSET.store(0, Ordering::Relaxed);
+        }
+        if armed {
+            if rms >= gate_low {
+                hang = 8;
+            } else if hang > 0 {
+                hang -= 1;
+            } else {
+                armed = false;
+                VOICE_ARMED.store(0, Ordering::Relaxed);
+            }
+        }
+        VOICE_HANG.store(hang, Ordering::Relaxed);
+        let gain = if armed && hang > 0 {
+            if rms >= gate_low {
+                (UPLOAD_TARGET_RMS / rms.max(1.0)).clamp(1.0, UPLOAD_MAX_GAIN)
+            } else {
+                // 句内短暂停：保留原始电平不放大，避免把停顿底噪拉到 2000+
+                0.70
+            }
+        } else {
+            UPLOAD_IDLE_GAIN
+        };
+        UPLOAD_AGC_GAIN_X10.store((gain * 10.0) as u32, Ordering::Relaxed);
+        gain
     };
     // 软限幅：AGC 后超过 24000 的部分按 4:1 压缩，绝对峰值不超过 32767。
     let mut out_bytes = Vec::with_capacity(bytes.len());
