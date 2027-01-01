@@ -81,7 +81,14 @@ impl McpServer {
         let name = params.get("name").and_then(|n| n.as_str()).ok_or("Missing tool name")?;
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
-        if let Some(tool) = self.tools.get(name) {
+        let tool = self.tools.get(name).or_else(|| match name {
+            // 兼容云端音乐 MCP 提示词中的别名/旧名称。
+            "music.play_url" | "play_url" | "self.play_audio" => {
+                self.tools.get("self.music.play_url")
+            }
+            _ => None,
+        });
+        if let Some(tool) = tool {
             let exec_result = tool.call(args).await?;
             
             // Standard MCP Tool Output Format

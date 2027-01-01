@@ -23,9 +23,21 @@ pub use opus_codec::OpusEncoder;
 /// Packet sent to the playback thread. `epoch` allows interrupting/flushing
 /// queued TTS audio immediately without waiting for the queue to drain.
 #[derive(Debug, Clone)]
+pub enum PlayPayload {
+    /// Opus packet (cloud TTS or local prompt tone).
+    Opus(Vec<u8>),
+    /// Decoded interleaved PCM (local URL/music playback).
+    Pcm {
+        samples: Vec<i16>,
+        sample_rate: u32,
+        channels: u16,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct PlayPacket {
     pub epoch: u64,
-    pub data: Vec<u8>,
+    pub payload: PlayPayload,
 }
 
 /// Events emitted by the capture thread.

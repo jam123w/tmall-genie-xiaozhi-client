@@ -7,8 +7,9 @@ use super::alsa_device;
 use super::audio_system::AudioConfig;
 use super::echo_ref::{EchoReference, ReferenceTap};
 use super::opus_codec::OpusDecoder;
+use super::speex::Resampler;
 use super::stream_decoder::StreamDecoder;
-use super::PlayPacket;
+use super::{PlayPacket, PlayPayload};
 
 /// 全局播放数字余量：播放链路（功放 +4dB、tas5751 75）下麦克风 ADC 已出现
 /// 削波，削波产生的非线性失真无法被线性 AEC 消除。这里对全部播放内容统一
@@ -33,6 +34,85 @@ fn create_decoder(
             Ok(Box::new(decoder))
         }
         other => anyhow::bail!("Unsupported stream format: {}", other),
+    }
+}
+
+/// Converts decoded PCM (e.g. MP3 at 44.1k stereo) to the ALSA playback format.
+/// One Speex resampler state per input channel keeps music at full 48k stereo quality
+/// without routing it through the 24k mono Opus TTS decoder.
+struct PcmToAlsaConverter {
+    in_rate: u32,
+    in_channels: u32,
+    out_rate: u32,
+    out_channels: u32,
+    resamplers: Vec<Resampler>,
+}
+
+impl PcmToAlsaConverter {
+    fn new(in_rate: u32, in_channels: u32, out_rate: u32, out_channels: u32) -> Result<Self> {
+        if in_channels == 0 || out_channels == 0 {
+            anyhow::bail!("invalid PCM channel count in={} out={}", in_channels, out_channels);
+        }
+        let mut resamplers = Vec::new();
+        if in_rate != out_rate {
+            for _ in 0..in_channels {
+                resamplers.push(Resampler::new(1, in_rate, out_rate)?);
+            }
+        }
+        Ok(Self {
+            in_rate,
+            in_channels,
+            out_rate,
+            out_channels,
+            resamplers,
+        })
+    }
+
+    fn convert(&mut self, samples: &[i16]) -> Result<Vec<i16>> {
+        let in_ch = self.in_channels as usize;
+        let out_ch = self.out_channels as usize;
+        let frames = samples.len() / in_ch;
+        if frames == 0 {
+            return Ok(Vec::new());
+        }
+        let mut channels: Vec<Vec<i16>> = Vec::with_capacity(in_ch);
+        for c in 0..in_ch {
+            let mut ch_in = Vec::with_capacity(frames);
+            for i in 0..frames {
+                ch_in.push(samples[i * in_ch + c]);
+            }
+            if self.in_rate == self.out_rate {
+                channels.push(ch_in);
+            } else {
+                let max_out = ((frames as u64 * self.out_rate as u64) / self.in_rate as u64) as usize + 64;
+                let mut ch_out = vec![0i16; max_out];
+                let (_consumed, produced) =
+                    self.resamplers[c].process_int(0, &ch_in, &mut ch_out)?;
+                ch_out.truncate(produced as usize);
+                channels.push(ch_out);
+            }
+        }
+        let out_frames = channels.iter().map(|v| v.len()).min().unwrap_or(0);
+        let mut out = Vec::with_capacity(out_frames * out_ch);
+        for i in 0..out_frames {
+            if out_ch == 1 {
+                if in_ch == 1 {
+                    out.push(channels[0][i]);
+                } else {
+                    let sum: i32 = (0..in_ch).map(|c| channels[c][i] as i32).sum();
+                    out.push((sum / in_ch as i32) as i16);
+                }
+            } else if in_ch == 1 {
+                for _ in 0..out_ch {
+                    out.push(channels[0][i]);
+                }
+            } else {
+                for c in 0..out_ch {
+                    out.push(channels[c % in_ch][i]);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -62,6 +142,7 @@ pub fn play_thread(
 
     // 2. Initialize decoder via factory pattern
     let mut decoder = create_decoder(config, actual_rate, actual_channels)?;
+    let mut pcm_converter: Option<PcmToAlsaConverter> = None;
 
     // 3. Tap decoded playback as far-end reference for capture-side AEC
     let mut reference_tap = ReferenceTap::new(echo_ref, actual_rate, config.sample_rate)?;
@@ -157,7 +238,41 @@ pub fn play_thread(
                 if packet.epoch != current_epoch {
                     continue;
                 }
-                match decoder.decode(&packet.data) {
+                let decode_result = match packet.payload {
+                    PlayPayload::Opus(data) => decoder.decode(&data),
+                    PlayPayload::Pcm {
+                        samples,
+                        sample_rate,
+                        channels,
+                    } => {
+                        if channels == 0 {
+                            log::warn!("Ignoring PCM packet with zero channels");
+                            continue;
+                        }
+                        let need_new = pcm_converter
+                            .as_ref()
+                            .map(|c| {
+                                c.in_rate != sample_rate || c.in_channels != channels as u32
+                            })
+                            .unwrap_or(true);
+                        if need_new {
+                            match PcmToAlsaConverter::new(
+                                sample_rate,
+                                channels as u32,
+                                actual_rate as u32,
+                                actual_channels as u32,
+                            ) {
+                                Ok(c) => pcm_converter = Some(c),
+                                Err(e) => {
+                                    log::error!("PCM converter init failed: {}", e);
+                                    continue;
+                                }
+                            }
+                        }
+                        pcm_converter.as_mut().unwrap().convert(&samples)
+                    }
+                };
+                match decode_result {
                     Ok(mut pcm_data) => {
                         if pcm_data.is_empty() {
                             continue;

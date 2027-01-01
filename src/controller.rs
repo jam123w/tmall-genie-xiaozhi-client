@@ -1,4 +1,4 @@
-use crate::audio_bridge::{AudioBridge, AudioEvent};
+use crate::audio_bridge::{AudioBridge, AudioEvent, MusicRequest};
 use crate::bt::{self, BluetoothCommand};
 use crate::config::Config;
 use crate::gui_bridge::{GuiBridge, GuiEvent};
@@ -59,6 +59,10 @@ pub struct CoreController {
     /// 播报中被唤醒打断后置位：丢弃旧回复还在路上的 TTS 消息/音频，
     /// 直到新一轮用户语音的 STT 结果到达才解除。
     barge_in_pending: bool,
+    /// 音乐 MCP 选歌下发的 URL 播放请求；等本轮 TTS 播完再开始，避免叠音。
+    pending_music: Option<(MusicRequest, Instant)>,
+    /// 本地音乐正在播放：期间不向云端上传，唤醒词可随时打断并回到聆听。
+    music_playing: bool,
     config: Config,
     net_tx: mpsc::Sender<NetCommand>,
     audio_bridge: Arc<AudioBridge>,
@@ -96,6 +100,8 @@ impl CoreController {
             upload_sent_count: 0,
             upload_drop_count: 0,
             barge_in_pending: false,
+            pending_music: None,
+            music_playing: false,
             config,
             net_tx,
             audio_bridge,
@@ -127,6 +133,7 @@ impl CoreController {
             || self.followup_wait_until.is_some()
             || self.followup_arm_at.is_some();
         let busy = self.tts_playing
+            || self.music_playing
             || self.should_mute_mic
             || self.rejected_reply
             || crate::buttons::is_mic_muted()
@@ -228,6 +235,43 @@ impl CoreController {
         }
     }
 
+    /// 收到设备端音乐工具 `self.music.play_url` 请求：
+    /// TTS 还在播“这首《xx》来啦”时先挂起，等 tts stop 再放，避免叠音。
+    pub async fn handle_music_request(&mut self, request: MusicRequest) {
+        log::info!(
+            "Music MCP request: title=\"{}\" artist=\"{}\" url={}",
+            request.title,
+            request.artist,
+            request.url
+        );
+        if self.tts_playing || self.state == SystemState::Speaking {
+            log::info!("Music queued until current TTS finishes");
+            self.pending_music = Some((request, Instant::now()));
+        } else {
+            self.start_music_playback(request);
+        }
+    }
+
+    fn start_music_playback(&mut self, request: MusicRequest) {
+        self.pending_music = None;
+        self.music_playing = true;
+        self.tts_playing = false;
+        self.should_mute_mic = false;
+        self.listening_active = false;
+        self.followup_until = None;
+        self.followup_arm_at = None;
+        self.followup_wait_until = None;
+        self.preroll.clear();
+        self.audio_bridge.set_barge_in_mode(false);
+        self.audio_bridge.set_local_vad(false);
+        self.audio_bridge.play_music_url(request);
+        self.ignore_server_tts = true;
+        led::off();
+        self.state = SystemState::Idle;
+        self.broadcast_state();
+        log::info!("Starting local music playback; uploads paused until next wake");
+    }
+
     /// 主动唤醒（“天猫精灵 / 你好天猫 / 打开”）流程：
     /// - Idle：开启聆听并播放“我在，你说”应答；
     /// - 正在播报 TTS：立刻打断当前播报（含清空本地播放缓冲），开启新一轮聆听并应答；
@@ -235,6 +279,11 @@ impl CoreController {
     async fn handle_active_wake(&mut self) {
         self.clear_expired_rejection();
         let was_speaking = self.state == SystemState::Speaking || self.tts_playing;
+        if self.music_playing {
+            log::info!("Wake word during music playback; stopping music playback");
+            self.audio_bridge.flush_playback();
+            self.music_playing = false;
+        }
         if was_speaking {
             log::info!("Wake word during TTS playback; interrupting and opening listening session");
             let session_id = self.current_session_id.as_deref().unwrap_or("");
@@ -288,7 +337,7 @@ impl CoreController {
         self.drop_tts_audio_until_start = false;
         log::info!(
             "Wake prompt tone {} ms; uploading starts immediately without suppression",
-            AudioBridge::wake_ack_duration_ms()
+            self.audio_bridge.wake_ack_duration_ms()
         );
         self.upload_sent_count = 0;
         self.upload_drop_count = 0;
@@ -390,6 +439,8 @@ impl CoreController {
         }
         // 丢弃这条关闭指令触发的云端回复（TTS 文本和音频），直到下一次 STT 解封。
         self.barge_in_pending = true;
+        self.pending_music = None;
+        self.music_playing = false;
         self.wake_verifying = false;
         self.listening_active = false;
         self.tts_playing = false;
@@ -694,6 +745,11 @@ impl CoreController {
                             self.reject_current_reply("TTS arrived before wake-word STT confirmation").await;
                             return;
                         }
+                        if self.music_playing {
+                            log::info!("Cloud TTS started; stopping local music playback");
+                            self.audio_bridge.flush_playback();
+                            self.music_playing = false;
+                        }
                         self.should_mute_mic = false;
                         self.tts_playing = true;
                         if self.is_realtime() {
@@ -728,7 +784,11 @@ impl CoreController {
                         self.preroll.clear();
                         self.audio_bridge.set_barge_in_mode(false);
                         self.audio_bridge.set_local_vad(false);
-                        if self.is_realtime() {
+                        let pending_music = self.pending_music.take();
+                        if let Some((request, _)) = pending_music {
+                            log::info!("TTS stopped; starting queued music playback");
+                            self.start_music_playback(request);
+                        } else if self.is_realtime() {
                             // realtime 流不关闭：继续上传 AEC clean，云端等下一句话或超时关闭会话。
                             self.listening_active = true;
                             led::on();
@@ -976,6 +1036,19 @@ impl CoreController {
     pub async fn tick(&mut self) {
         let now = Instant::now();
         self.clear_expired_rejection();
+        if !self.tts_playing {
+            let expired = self
+                .pending_music
+                .as_ref()
+                .map(|(_, at)| now.duration_since(*at) >= Duration::from_secs(4))
+                .unwrap_or(false);
+            if expired {
+                if let Some((request, _)) = self.pending_music.take() {
+                    log::warn!("Queued music request timed out waiting for TTS stop; starting now");
+                    self.start_music_playback(request);
+                }
+            }
+        }
         self.sync_mic_gain();
         if self.is_realtime() {
             // realtime 模式没有本地预录/本地 VAD/定时回 Idle，会话由云端控制。

@@ -18,7 +18,7 @@ mod wakeword;
 mod wifi_provision;
 mod wku;
 
-use audio_bridge::{AudioBridge, AudioEvent};
+use audio_bridge::{AudioBridge, AudioEvent, MusicRequest};
 use config::Config;
 use controller::CoreController;
 use gui_bridge::{GuiBridge, GuiEvent};
@@ -108,7 +108,10 @@ async fn main() -> anyhow::Result<()> {
         vec![]
     };
 
-    let mcp_server = Arc::new(init_mcp_gateway(mcp_configs));
+    // 设备侧音乐播放工具 -> 控制主循环（与云端 TTS 状态协同，避免重叠出声）
+    let (tx_music, mut rx_music) = mpsc::unbounded_channel::<MusicRequest>();
+
+    let mcp_server = Arc::new(init_mcp_gateway(mcp_configs, tx_music));
 
     // 创建通道，用于组件间通信
     // 事件通道
@@ -208,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
             Some(event) = rx_audio_event.recv() => controller.handle_audio_event(event).await,
             Some(event) = rx_gui_event.recv() => controller.handle_gui_event(event).await,
             Some(event) = rx_wake_event.recv() => controller.handle_wake_event(event).await,
+            Some(req) = rx_music.recv() => controller.handle_music_request(req).await,
         }
     }
     // 退出时关灯，避免服务停止后状态灯常亮。

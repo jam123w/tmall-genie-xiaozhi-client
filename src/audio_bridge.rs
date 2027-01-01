@@ -1,14 +1,23 @@
 use crate::config::Config;
 use crate::wakeword::WakeEvent;
 use tokio::sync::mpsc;
-use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, PlayPacket};
+use crate::audio::{AudioCaptureEvent, AudioConfig, AudioSystem, OpusEncoder, PlayPacket, PlayPayload};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// 本地唤醒提示音“叮”（24kHz / 单声道 / s16le PCM）。
-/// 不再播放“我在，你说”语音，避免短促语音受链路重采样影响发闷发卡。
-const WAKE_ACK_PCM: &[u8] = include_bytes!("../assets/wake_ack.pcm");
+/// 本地唤醒提示音（24kHz / 单声道 / s16le PCM）：
+/// 每次唤醒在“我在，你说”和“你好主人”两句之间轮流切换。
+const WAKE_ACK_1_PCM: &[u8] = include_bytes!("../assets/wake_ack_1.pcm");
+const WAKE_ACK_2_PCM: &[u8] = include_bytes!("../assets/wake_ack_2.pcm");
 const WAKE_ACK_SAMPLE_RATE: u32 = 24000;
+
+/// 云端音乐 MCP 通过 `self.music.play_url` 下发的播放请求。
+#[derive(Debug, Clone)]
+pub struct MusicRequest {
+    pub url: String,
+    pub title: String,
+    pub artist: String,
+}
 /// 云端 TTS 与本地唤醒提示音实际都是 24kHz Opus；不能跟随 hello 上行改成 16kHz，
 /// 否则播放会先被降到 16kHz 再升到 48kHz，音色发闷/发卡。
 const PLAYBACK_OPUS_SAMPLE_RATE: u32 = 24_000;
@@ -125,6 +134,7 @@ pub struct AudioBridge {
     barge_in_mode: Arc<AtomicBool>,
     opus_sample_rate: u32,
     opus_bitrate: i32,
+    wake_ack_index: AtomicU64,
 }
 
 impl AudioBridge {
@@ -362,6 +372,7 @@ impl AudioBridge {
             barge_in_mode,
             opus_sample_rate: PLAYBACK_OPUS_SAMPLE_RATE,
             opus_bitrate: audio_config.opus_bitrate,
+            wake_ack_index: AtomicU64::new(0),
         })
     }
 
@@ -378,9 +389,14 @@ impl AudioBridge {
         self.barge_in_mode.store(enabled, Ordering::SeqCst);
     }
 
-    /// 唤醒提示音“叮”的时长（毫秒），用于日志与诊断。
-    pub fn wake_ack_duration_ms() -> u64 {
-        let samples = (WAKE_ACK_PCM.len() / 2) as u64;
+    /// 下一次唤醒提示音的时长（毫秒），用于日志与诊断。
+    pub fn wake_ack_duration_ms(&self) -> u64 {
+        let pcm = if self.wake_ack_index.load(Ordering::SeqCst) % 2 == 0 {
+            WAKE_ACK_1_PCM
+        } else {
+            WAKE_ACK_2_PCM
+        };
+        let samples = (pcm.len() / 2) as u64;
         (samples * 1000 + WAKE_ACK_SAMPLE_RATE as u64 - 1) / WAKE_ACK_SAMPLE_RATE as u64
     }
 
@@ -390,13 +406,16 @@ impl AudioBridge {
         log::info!("Local playback flushed for barge-in (epoch={})", epoch);
     }
 
-    /// 播放本地唤醒提示音“叮”，不依赖云端 TTS，唤醒后立刻能听到表示正在聆听。
+    /// 播放本地唤醒提示音（“我在，你说”/“你好主人”轮播），不依赖云端 TTS。
     ///
     /// 必须按 20ms 节拍逐包写入播放队列，不能一次把整段提示音包灌进 ALSA：
     /// 实测一次性灌入会把 ALSA 队列堆到 32k 帧（约 0.68s），播放参考与麦克风回声
     /// 时序错位，libace 的硬件参考 AEC 在提示音期间几乎失效，云端会把提示音识别成用户说话。
     /// 改成分帧发送后，播放队列深度与云端流式 TTS 相同，AEC 能正常抵消提示音。
     pub async fn play_wake_ack(&self) {
+        let slot = self.wake_ack_index.fetch_add(1, Ordering::SeqCst);
+        let pcm = if slot % 2 == 0 { WAKE_ACK_1_PCM } else { WAKE_ACK_2_PCM };
+        log::info!("Wake prompt voice #{} ({} bytes)", slot % 2 + 1, pcm.len());
         let play_tx = self.play_tx.clone();
         let opus_sample_rate = self.opus_sample_rate;
         let opus_bitrate = self.opus_bitrate;
@@ -420,14 +439,14 @@ impl AudioBridge {
                 };
                 let frame_len = encoder.input_frame_samples().max(1);
                 let bytes_per_frame = frame_len * 2;
-                for chunk in WAKE_ACK_PCM.chunks(bytes_per_frame) {
+                for chunk in pcm.chunks(bytes_per_frame) {
                     let mut pcm = vec![0i16; frame_len];
                     for (i, pair) in chunk.chunks_exact(2).enumerate() {
                         pcm[i] = i16::from_le_bytes([pair[0], pair[1]]);
                     }
                     match encoder.encode(&pcm) {
                         Ok(data) if !data.is_empty() => {
-                            let packet = PlayPacket { epoch, data };
+                            let packet = PlayPacket { epoch, payload: PlayPayload::Opus(data) };
                             if play_tx.blocking_send(packet).is_err() {
                                 log::warn!("播放唤醒应答语音失败: 播放队列已关闭");
                                 return;
@@ -451,11 +470,216 @@ impl AudioBridge {
     pub async fn send_audio(&self, data: &[u8]) -> anyhow::Result<()> {
         let packet = PlayPacket {
             epoch: self.play_epoch.load(Ordering::SeqCst),
-            data: data.to_vec(),
+            payload: PlayPayload::Opus(data.to_vec()),
         };
         self.play_tx
             .send(packet)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to send audio for playback: {}", e))
     }
+
+    /// 从音乐 MCP 返回的 URL 下载 MP3 并直接解码成 PCM 推入播放队列。
+    /// 递增播放 epoch，先停掉可能还在收尾的云端 TTS/旧音乐，再异步下载与解码。
+    pub fn play_music_url(&self, request: MusicRequest) {
+        let play_tx = self.play_tx.clone();
+        let play_epoch = self.play_epoch.clone();
+        let epoch = play_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        log::info!(
+            "Music playback requested: title=\"{}\" artist=\"{}\" url={} (epoch={})",
+            request.title,
+            request.artist,
+            request.url,
+            epoch
+        );
+        tokio::spawn(async move {
+            match download_music_bytes(&request.url).await {
+                Ok(bytes) => {
+                    log::info!(
+                        "Music downloaded: title=\"{}\" bytes={}",
+                        request.title,
+                        bytes.len()
+                    );
+                    let title = request.title.clone();
+                    let spawn_res = std::thread::Builder::new()
+                        .name("music-decode".into())
+                        .spawn(move || {
+                            match decode_mp3_and_stream(bytes, epoch, play_tx, play_epoch) {
+                                Ok(()) => log::info!(
+                                    "Music playback finished: title=\"{}\"",
+                                    title
+                                ),
+                                Err(e) => log::error!(
+                                    "Music playback failed: title=\"{}\" err={:#}",
+                                    title,
+                                    e
+                                ),
+                            }
+                        });
+                    if let Err(e) = spawn_res {
+                        log::error!("Failed to spawn music decode thread: {}", e);
+                    }
+                }
+                Err(e) => log::error!(
+                    "Music download failed: title=\"{}\" url={} err={:#}",
+                    request.title,
+                    request.url,
+                    e
+                ),
+            }
+        });
+    }
+}
+
+const MAX_MUSIC_BYTES: usize = 24 * 1024 * 1024;
+
+async fn download_music_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        anyhow::bail!("Unsupported music URL scheme: {}", url);
+    }
+    // 音乐 MCP 的 meting 链接会按 UA 返回 302 到真实 mp3，缺少浏览器 UA 时实测返回空 body。
+    let client = reqwest::Client::builder()
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        )
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(45))
+        .build()?;
+    let resp = client
+        .get(url)
+        .header("Accept", "*/*")
+        .header("Referer", "https://music.163.com/")
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("HTTP {}", status);
+    }
+    if let Some(len) = resp.content_length() {
+        log::info!("Music response: status={} content_length={}", status, len);
+        if len == 0 {
+            anyhow::bail!("Empty music response body");
+        }
+        if len as usize > MAX_MUSIC_BYTES {
+            anyhow::bail!("Music file too large: {} bytes", len);
+        }
+    }
+    let bytes = resp.bytes().await?;
+    if bytes.is_empty() {
+        anyhow::bail!("Empty music response body (missing User-Agent or redirect?)");
+    }
+    if bytes.len() > MAX_MUSIC_BYTES {
+        anyhow::bail!("Music file too large: {} bytes", bytes.len());
+    }
+    Ok(bytes.to_vec())
+}
+
+fn decode_mp3_and_stream(
+    bytes: Vec<u8>,
+    epoch: u64,
+    play_tx: mpsc::Sender<PlayPacket>,
+    play_epoch: Arc<AtomicU64>,
+) -> anyhow::Result<()> {
+    use std::io::Cursor;
+    use symphonia::core::audio::{SampleBuffer, Signal};
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let cursor = Cursor::new(bytes);
+    let mss = MediaSourceStream::new(Box::new(cursor), MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("probe mp3 failed: {}", e))?;
+    let mut format = probed.format;
+    let (track_id, codec_params) = {
+        let track = format
+            .default_track()
+            .ok_or_else(|| anyhow::anyhow!("no audio track in mp3"))?;
+        (track.id, track.codec_params.clone())
+    };
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())?;
+
+    let mut packets: u64 = 0;
+    let mut frames: u64 = 0;
+    let mut sample_rate = 0u32;
+    let mut channels = 0u16;
+
+    loop {
+        if play_epoch.load(Ordering::SeqCst) != epoch {
+            log::info!("Music decode stopped by epoch change (epoch={})", epoch);
+            break;
+        }
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => break,
+            Err(e) => return Err(anyhow::anyhow!("mp3 read error: {}", e)),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                let capacity = decoded.capacity() as u64;
+                let ch = spec.channels.count();
+                if capacity == 0 || ch == 0 {
+                    continue;
+                }
+                sample_rate = spec.rate;
+                channels = ch as u16;
+                let mut sample_buf = SampleBuffer::<i16>::new(capacity, spec);
+                sample_buf.copy_interleaved_ref(decoded);
+                let samples = sample_buf.samples();
+                if samples.is_empty() {
+                    continue;
+                }
+                frames += (samples.len() / ch) as u64;
+                packets += 1;
+                let payload = PlayPayload::Pcm {
+                    samples: samples.to_vec(),
+                    sample_rate,
+                    channels,
+                };
+                if play_tx
+                    .blocking_send(PlayPacket { epoch, payload })
+                    .is_err()
+                {
+                    log::warn!("Music playback queue closed; stopping decode");
+                    break;
+                }
+            }
+            Err(SymphoniaError::DecodeError(e)) => {
+                log::warn!("MP3 decode warning: {}", e);
+                continue;
+            }
+            Err(e) => return Err(anyhow::anyhow!("mp3 decode error: {}", e)),
+        }
+    }
+    log::info!(
+        "Music decoded: packets={} frames={} rate={} ch={}",
+        packets,
+        frames,
+        sample_rate,
+        channels
+    );
+    Ok(())
+}
 }
