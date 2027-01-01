@@ -89,7 +89,10 @@ fn open_pcm(
 
         // 动态协商 Buffer Size（让 ALSA 分配尽量充裕的缓冲区，抗击 USB 传输抖动）
         let max_buffer = hwp.get_buffer_size_max().unwrap_or(8192) as usize;
-        let target_buffer = std::cmp::min(max_buffer, 8192) as alsa::pcm::Frames;
+        // 播放侧需要更大的环形缓冲来吸收网络 TTS 包抖动，避免周期性 XRUN；
+        // XRUN 会让播放时间线跳变、参考信号与麦克风错位 30ms 以上，AEC 直接失效。
+        let want_buffer = if matches!(direction, Direction::Playback) { 32768 } else { 8192 };
+        let target_buffer = std::cmp::min(max_buffer, want_buffer) as alsa::pcm::Frames;
         if let Err(e) = hwp.set_buffer_size_near(target_buffer) {
             log::warn!("Could not set optimal buffer size: {}", e);
         }
@@ -117,13 +120,13 @@ fn open_pcm(
             // 采集：必须为 1（与 snd_pcm_set_params 行为一致），让首个 readi 立即启动
             // 硬件采集；若沿用 buffer/2 的大阈值，hw:0,1 会一直停在 PREPARED，
             // readi 随后返回 EIO。
-            let start_threshold = match direction {
-                Direction::Playback => {
-                    (actual_buffer_size / 2).max(actual_period_size) as alsa::pcm::Frames
-                }
-                Direction::Capture => 1,
-            };
-            let _ = swp.set_start_threshold(start_threshold);
+            // 播放：必须立即启动。之前用 buffer/2 作为启动阈值，第一包参考
+            // 样本写入时按“立即播放”锚定，但硬件实际要等半个缓冲才出声，
+            // 导致参考时间线比真实扬声器提前 30~80ms 且每次唤醒/每句 TTS
+            // 漂移不同，AEC 滤波器无法收敛（实测麦克风-参考互相关在
+            // 20ms / 49ms 之间来回跳，ERLE 只有 10~19dB）。
+            // 现在播放/采集都用 1：写入第一帧即启动，参考锚点与真实出声一致。
+            let _ = swp.set_start_threshold(1 as alsa::pcm::Frames);
 
             // 设置可用空间下限阈值
             let _ = swp.set_avail_min(actual_period_size as alsa::pcm::Frames);
