@@ -166,7 +166,23 @@ pub fn play_thread(
                         // Pushing at decode time put the reference ~170ms ahead of
                         // the actual speaker output, so libace AEC could not cancel it.
                         if frames_written > ref_from_frame {
-                            let delay_frames = pcm.delay().unwrap_or(0).max(0) as usize;
+                            let raw_delay = pcm.delay().unwrap_or(0).max(0) as usize;
+                            // ALSA 在 xrun 恢复后的首包有时会把整个硬件缓冲（实测 32401 帧≈675ms）
+                            // 当作 delay 返回，若直接用于参考排期，AEC 参考会晚 0.6 秒才出现，
+                            // 唤醒提示音前 300ms 的“我在”就完全没被抵消，被云端 STT 识别并抢答。
+                            // 正常播放时 delay 约 2700~3100 帧（~60ms），超过 100ms 一律视为异常，
+                            // 回退到实测正常的 60ms 名义延迟。
+                            let nominal_delay = actual_rate as usize * 60 / 1000;
+                            let delay_frames = if raw_delay > actual_rate as usize / 10 {
+                                log::warn!(
+                                    "异常 ALSA delay_frames={}（>100ms），按名义延迟 {} 帧排期 AEC 参考",
+                                    raw_delay,
+                                    nominal_delay
+                                );
+                                nominal_delay
+                            } else {
+                                raw_delay
+                            };
                             let ahead_frames = delay_frames.saturating_sub(frames_written - ref_from_frame);
                             let played_frames = frames_written - ref_from_frame;
                             let from_sample = ref_from_frame * actual_channels as usize;
