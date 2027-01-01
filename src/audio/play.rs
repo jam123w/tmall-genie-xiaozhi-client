@@ -81,9 +81,11 @@ pub fn play_thread(
     let mut ref_frames: u64 = 0;
     // 播放保持器：网络 TTS 包迟到或句间停顿时，用 20ms 静音帧填满 ALSA 缓冲，
     // 避免硬件欠载进入 XRUN（EPIPE）后 prepare 清空队列导致回答断断续续。
-    let silence_frames = (actual_rate / 50).max(1) as usize; // 20ms
+    // 只维持约 30ms 水位：既要防止 ALSA 欠载，又不能把队列堆到 >100ms，
+    // 否则会被“异常 delay”判断误钳制为 60ms，导致 AEC 参考整体提前 40ms+ 失效。
+    let silence_frames = (actual_rate / 100).max(1) as usize; // 10ms
     let silence_pcm: Vec<i16> = vec![0i16; silence_frames * actual_channels as usize];
-    let keepalive_target = (actual_rate as usize / 10).max(silence_frames); // 100ms 水位
+    let keepalive_target = (actual_rate as usize * 3 / 100).max(silence_frames); // 30ms 水位
 
     loop {
         if !running.load(Ordering::Relaxed) {
@@ -227,10 +229,10 @@ pub fn play_thread(
                             // 正常播放时 delay 约 2700~3100 帧（~60ms），超过 100ms 一律视为异常，
                             // 回退到实测正常的 60ms 名义延迟。
                             let nominal_delay = actual_rate as usize * 60 / 1000;
-                            let delay_frames = if raw_delay > actual_rate as usize / 10 {
+                            let delay_frames = if raw_delay > actual_rate as usize * 200 / 1000 {
                                 if ref_packets == 0 || ref_packets % 100 == 0 {
                                     log::warn!(
-                                        "异常 ALSA delay_frames={}（>100ms），按名义延迟 {} 帧排期 AEC 参考",
+                                        "异常 ALSA delay_frames={}（>200ms），按名义延迟 {} 帧排期 AEC 参考",
                                         raw_delay,
                                         nominal_delay
                                     );

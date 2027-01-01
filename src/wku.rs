@@ -194,7 +194,7 @@ static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// 本机底噪约 110~160 RMS、正常说话约 260~400 RMS：
 /// 底噪保持 1x（不再把环境噪声放大到 1800+ RMS 淹没云端 VAD），
 /// 超过自适应噪声门限的语音才提升到 12x，并软限幅。
-const UPLOAD_SPEECH_GAIN: f32 = 12.0;
+const UPLOAD_SPEECH_GAIN: f32 = 16.0;
 /// 噪声底估计（RMS*10 存成整数），只在安静帧上缓慢更新。
 static UPLOAD_NOISE_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1400);
 /// 平滑后的信号电平（RMS*10）：单帧瞬态噪声不会触发语音增益，持续人声约 100ms 内拉满。
@@ -250,7 +250,8 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16], ref_rms: f32) {
     let (gate_low, gate_high) = if playing {
         ((floor * 2.0).max(260.0), (floor * 2.7).max(380.0))
     } else {
-        ((floor * 1.35).max(160.0), (floor * 1.80).max(230.0))
+        // 实测夜间底噪 ~70~95 RMS：门限压低到 140/210，安静说话的 160~250 也能拉满增益。
+        ((floor * 1.50).max(140.0), (floor * 2.00).max(210.0))
     };
     let gain = if gain_level <= gate_low {
         1.0
