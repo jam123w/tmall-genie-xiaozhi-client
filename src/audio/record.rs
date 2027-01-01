@@ -720,8 +720,15 @@ pub fn record_thread_wku(
                 log::warn!("wku_feed 返回 {} (累计 {})", rc, feed_errors);
             }
         }
-        // 上行改回完整原厂链路：不在这里传 clean_l，也不用自研增益；
-        // 原厂 wku 前端处理后的 cb_sgp PCM 会在 on_sgp 中直接送编码/上传线程。
+        // 原厂 wku 的 cb_sgp 实测不含有效 AEC，上行使用 libaiengine 的原厂
+        // AEC 输出 clean_l。播放期间 send_clean_pcm 内部固定 1x 增益，避免
+        // 把线性 AEC 之后的残余回声再放大后被云端当成用户说话。
+        let mut ref_sq = 0f64;
+        for &r in ref_buf.iter().take(OUT_FRAMES) {
+            ref_sq += (r as f64) * (r as f64);
+        }
+        let ref_rms = (ref_sq / OUT_FRAMES as f64).sqrt() as f32;
+        crate::wku::send_clean_pcm(&clean_l, &clean_r, ref_rms);
         total_out_frames += OUT_FRAMES as u64;
         hist_mic.extend_from_slice(&mic_l);
         hist_ref.extend_from_slice(&ref_buf);

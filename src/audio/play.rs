@@ -89,6 +89,10 @@ pub fn play_thread(
     // 静音帧只用于喂 ALSA 防止欠载，不写入 AEC 参考时间线；真正有 TTS 音频到达时
     // 以该包的真实 ALSA delay 重新锚定参考，避免长时间补静音造成参考漂移/错位。
     let mut silence_since_audio = false;
+    // snd_pcm_delay() 偶发异常大值（实测唤醒应答出现过 32761 帧≈682ms，
+    // 常规仅 4085~4685 帧≈255~293ms）。异常值会把 AEC 参考推到 600ms 后，
+    // 整段播放期间参考对不上、回声全漏，因此只接受 0.6s 内的有效读数。
+    let mut last_valid_delay = 4800usize;
 
     loop {
         if !running.load(Ordering::Relaxed) {
@@ -226,12 +230,21 @@ pub fn play_thread(
                                 silence_since_audio = false;
                             }
                             let raw_delay = pcm.delay().unwrap_or(0).max(0) as usize;
-                            // 必须使用真实的 ALSA 排队延迟。TTS 是整句下发，写入速度远快于
-                            // 实时播放，snd_pcm_delay() 会短时达到 10000+ 帧（200ms+）；这是
-                            // 真实排队时长，不是异常。此前把 >200ms 一律钳成 60ms 名义延迟，
-                            // 导致 AEC 参考提前约 160ms，ERLE 从 27dB 掉到 8~13dB，残余回声
-                            // 又被上行增益放大，云端就把 TTS 当成用户说话（自问自答）。
-                            let delay_frames = raw_delay;
+                            // 使用真实 ALSA 排队延迟（TTS 整句写入时可达 200~300ms），
+                            // 但过滤 snd_pcm_delay() 偶发的异常尖峰（如 32761 帧）。
+                            let delay_frames = if raw_delay > 9_600 {
+                                log::warn!(
+                                    "[play] snd_pcm_delay 异常 {} 帧，沿用上次有效延迟 {} 帧",
+                                    raw_delay,
+                                    last_valid_delay
+                                );
+                                last_valid_delay
+                            } else {
+                                if raw_delay > 1_000 {
+                                    last_valid_delay = raw_delay;
+                                }
+                                raw_delay
+                            };
                             let ahead_frames = delay_frames.saturating_sub(frames_written - ref_from_frame);
                             let played_frames = frames_written - ref_from_frame;
                             let from_sample = ref_from_frame * actual_channels as usize;
