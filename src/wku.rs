@@ -190,17 +190,14 @@ pub fn upload_window_open() -> bool {
 
 static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 上行人声增益：本机麦克风灵敏度较低（正常说话 clean RMS 仅约 200~300），
-/// 原厂链路有自动增益，这里对 AEC clean 做固定 4x 提升并软限幅，避免云端 STT
-/// 与本地连续对话 VAD 因电平过低听不到人声。提示音已被 AEC 消到 ~10~50 RMS，
-/// 放大后仍低于噪声门限，不会重新触发误识。
-const UPLOAD_NOISE_GAIN: f32 = 2.0;
-const UPLOAD_SPEECH_GAIN: f32 = 18.0;
-const UPLOAD_GATE_LOW_RMS: f32 = 110.0;
-const UPLOAD_GATE_HIGH_RMS: f32 = 220.0;
-
-/// 最近一个 32ms 块在增益前的 clean 能量（用于 TTS 播放期间的近端人声打断检测，
-/// 避免把 AEC 残余回声一起放大后误触发）。单位为 RMS*10 存成整数。
+/// 上行自适应噪声门 + 语音提升。
+/// 本机底噪约 110~160 RMS、正常说话约 260~400 RMS：
+/// 底噪保持 1x（不再把环境噪声放大到 1800+ RMS 淹没云端 VAD），
+/// 超过自适应噪声门限的语音才提升到 12x，并软限幅。
+const UPLOAD_SPEECH_GAIN: f32 = 12.0;
+/// 噪声底估计（RMS*10 存成整数），只在安静帧上缓慢更新。
+static UPLOAD_NOISE_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1400);
+/// 最近一个 32ms 块在增益前的 clean 能量（仅供诊断/兼容）。
 static LAST_CLEAN_RAW_RMS_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn last_clean_raw_rms() -> f32 {
@@ -208,12 +205,6 @@ pub fn last_clean_raw_rms() -> f32 {
 }
 
 /// 把外部 AEC clean 的 16k 双麦 PCM（S16_LE）选优后送入 Opus 上行编码线程。
-///
-/// 原厂 AEC 的两路输出在提示音期间对近端人声的保留差异很大（同一句话左右
-/// 声道 RMS 可能相差 3~4 倍，差的一路会把人声压成噪声），所以每个 32ms 块
-/// 选择能量更大的一路作为上行输入；再按块 RMS 做噪声门 + 12x 语音提升
-/// （底噪 ~80-100 RMS 只放 2x，语音 250+ RMS 提到 3000+，让云端 STT 的
-/// 服务端 VAD 能稳定触发），最后软限幅。
 pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
     let n = left.len().min(right.len());
     if n == 0 {
@@ -229,14 +220,28 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
     }
     let chosen = if energy_r > energy_l { right } else { left };
     let rms = ((energy_l.max(energy_r) / n as f64).sqrt()) as f32;
-    LAST_CLEAN_RAW_RMS_X10.store((rms * 10.0) as u32, std::sync::atomic::Ordering::Relaxed);
-    let gain = if rms <= UPLOAD_GATE_LOW_RMS {
-        UPLOAD_NOISE_GAIN
-    } else if rms >= UPLOAD_GATE_HIGH_RMS {
+    use std::sync::atomic::Ordering;
+    LAST_CLEAN_RAW_RMS_X10.store((rms * 10.0) as u32, Ordering::Relaxed);
+
+    // 自适应噪声底：安静/略高于底噪时缓慢跟随；明显高于底噪的语音不拉高底噪。
+    let mut floor = UPLOAD_NOISE_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
+    if rms < floor * 1.35 {
+        floor = floor * 0.98 + rms * 0.02;
+    } else if rms < floor * 1.6 {
+        floor = floor * 0.995 + rms * 0.005;
+    }
+    floor = floor.clamp(60.0, 240.0);
+    UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
+
+    let gate_low = (floor * 1.30).max(150.0);
+    let gate_high = (floor * 1.65).max(210.0);
+    let gain = if rms <= gate_low {
+        1.0
+    } else if rms >= gate_high {
         UPLOAD_SPEECH_GAIN
     } else {
-        let t = (rms - UPLOAD_GATE_LOW_RMS) / (UPLOAD_GATE_HIGH_RMS - UPLOAD_GATE_LOW_RMS);
-        UPLOAD_NOISE_GAIN + (UPLOAD_SPEECH_GAIN - UPLOAD_NOISE_GAIN) * t
+        let t = (rms - gate_low) / (gate_high - gate_low);
+        1.0 + (UPLOAD_SPEECH_GAIN - 1.0) * t
     };
     let mut bytes = Vec::with_capacity(n * 2);
     for &v in &chosen[..n] {

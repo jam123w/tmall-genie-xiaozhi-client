@@ -225,9 +225,9 @@ impl Config {
         // 校验唤醒 listen_mode
         if self.wakeword.enabled {
             // 启用原厂 wku 本地唤醒时只允许 auto / manual 两种 listen 模式
-            if !matches!(self.wakeword.listen_mode.as_str(), "auto" | "manual") {
+            if !matches!(self.wakeword.listen_mode.as_str(), "auto" | "manual" | "realtime") {
                 anyhow::bail!(
-                    "配置错误：wakeword.listen_mode={:?} 只能是 auto 或 manual",
+                    "配置错误：wakeword.listen_mode={:?} 只能是 auto、manual 或 realtime",
                     self.wakeword.listen_mode
                 );
             }

@@ -721,9 +721,9 @@ pub fn record_thread_wku(
         // 云端上行不再取 wku 的 SGP 输出：wku 内部还会做二次 AEC/波束处理，
         // 会把已由 libaiengine 消过回声的 clean 再减一次，既漏提示音又吃人声。
         // 上传窗口由 wku 的 status=0 SGP 回调计时打开，窗内直接上行 AEC clean。
-        if crate::wku::upload_window_open() {
-            crate::wku::send_clean_pcm(&clean_l, &clean_r);
-        }
+        // 始终把 AEC clean 送给上行编码线程：realtime 模式需要连续流，
+        // 且由控制器按状态决定是否上传，不再依赖 wku 的 SGP 窗口。
+        crate::wku::send_clean_pcm(&clean_l, &clean_r);
         total_out_frames += OUT_FRAMES as u64;
         hist_mic.extend_from_slice(&mic_l);
         hist_ref.extend_from_slice(&ref_buf);

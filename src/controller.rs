@@ -111,6 +111,10 @@ impl CoreController {
     }
 
     /// 广播状态变化
+    fn is_realtime(&self) -> bool {
+        self.config.wakeword.listen_mode == "realtime"
+    }
+
     fn broadcast_state(&self) {
         log::info!("[State Broadcast] State changed to: {:?}", self.state);
         let _ = self.state_tx.send(self.state);
@@ -221,7 +225,7 @@ impl CoreController {
             log::info!("Wake word during TTS playback; interrupting and opening listening session");
             let session_id = self.current_session_id.as_deref().unwrap_or("");
             let abort_cmd = format!(
-                r#"{{"session_id":"{}","type":"abort"}}"#,
+                r#"{{"session_id":"{}","type":"abort","reason":"wake_word_detected"}}"#,
                 session_id
             );
             if let Err(e) = self.net_tx.send(NetCommand::SendText(abort_cmd)).await {
@@ -255,10 +259,11 @@ impl CoreController {
         self.listening_active = true;
         // 原厂行为：唤醒瞬间就开流上传，“我在，你说”只并行播放，不屏蔽上传。
         // 回声由采集前级 AEC 用播放参考抵消；VAD/EOU 收尾由云端/本地状态机处理。
-        self.followup_until = Some(Instant::now() + Duration::from_secs(15));
+        self.followup_until = if self.is_realtime() { None } else { Some(Instant::now() + Duration::from_secs(15)) };
         self.followup_arm_at = None;
         self.followup_wait_until = None;
         self.preroll.clear();
+        self.audio_bridge.set_barge_in_mode(false);
         self.audio_bridge.set_local_vad(false);
         self.wake_verifying = false;
         self.rejected_reply = false;
@@ -672,23 +677,28 @@ impl CoreController {
                             self.reject_current_reply("TTS arrived before wake-word STT confirmation").await;
                             return;
                         }
-                        self.should_mute_mic = true;
+                        self.should_mute_mic = false;
                         self.tts_playing = true;
-                        self.listening_active = false;
-                        self.followup_until = None;
+                        if self.is_realtime() {
+                            // 官方 ESP32 做法：realtime 模式 TTS 播放期间保持 AEC 上行，
+                            // 由云端 VAD/STT 判断插话并打断，不做本地 RMS 打断。
+                            self.listening_active = true;
+                            self.followup_until = None;
+                        } else {
+                            self.listening_active = false;
+                            self.followup_until = None;
+                        }
                         self.followup_arm_at = None;
                         self.followup_wait_until = None;
                         self.preroll.clear();
-                        // TTS 播放期间持续缓存最近 1.5s 预录，并用原始 clean RMS
-                        // 的打断检测捕捉用户的近端插话（不误把回声当人声）。
-                        self.audio_bridge.set_barge_in_mode(true);
-                        self.audio_bridge.set_local_vad(true);
+                        self.audio_bridge.set_barge_in_mode(false);
+                        self.audio_bridge.set_local_vad(false);
                         led::off();
                         if self.state != SystemState::Speaking {
                             self.state = SystemState::Speaking;
                             self.broadcast_state();
                         }
-                        log::info!("TTS Started (state={}), muting mic until tts stop", state);
+                        log::info!("TTS Started (state={}), realtime_upload={}", state, self.is_realtime());
                         if let Err(e) = self.gui_bridge.send_message(r#"{"state": 6}"#).await {
                             log::error!("Failed to send state 6 to GUI: {}", e);
                         }
@@ -696,26 +706,36 @@ impl CoreController {
                         self.drop_tts_audio_until_start = true;
                         self.should_mute_mic = false;
                         self.tts_playing = false;
-                        self.listening_active = false;
                         self.followup_until = None;
                         self.followup_wait_until = None;
                         self.preroll.clear();
                         self.audio_bridge.set_barge_in_mode(false);
                         self.audio_bridge.set_local_vad(false);
-                        led::off();
-                        self.state = SystemState::Idle;
-                        self.broadcast_state();
-                        log::info!("TTS Stopped (state=stop); arming continuous-dialog VAD after tail cooldown");
-                        if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
-                            log::error!("Failed to send state 3 to GUI: {}", e);
-                        }
-                        self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(300));
-                        if !self.barge_in_pending && !crate::buttons::is_mic_muted() {
-                            // 播放尾音排空约 200ms 后布防本地 VAD；冷却期间就开始缓存预录，
-                            // 避免用户紧接着说的话被吃掉开头。仍不向云端开流直到检出说话。
-                            self.preroll.clear();
-                            self.followup_arm_at = Some(Instant::now() + Duration::from_millis(300));
-                            log::info!("Continuous dialog: waiting for playback reference to drain before arming VAD (preroll starts now)");
+                        if self.is_realtime() {
+                            // realtime 流不关闭：继续上传 AEC clean，云端等下一句话或超时关闭会话。
+                            self.listening_active = true;
+                            led::on();
+                            self.state = SystemState::Listening;
+                            self.broadcast_state();
+                            log::info!("TTS Stopped (state=stop); realtime listening stays open");
+                            if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
+                                log::error!("Failed to send state 5 to GUI: {}", e);
+                            }
+                        } else {
+                            self.listening_active = false;
+                            led::off();
+                            self.state = SystemState::Idle;
+                            self.broadcast_state();
+                            log::info!("TTS Stopped (state=stop); arming continuous-dialog VAD after tail cooldown");
+                            if let Err(e) = self.gui_bridge.send_message(r#"{"state": 3}"#).await {
+                                log::error!("Failed to send state 3 to GUI: {}", e);
+                            }
+                            self.vad_cooldown_until = Some(Instant::now() + Duration::from_millis(300));
+                            if !self.barge_in_pending && !crate::buttons::is_mic_muted() {
+                                self.preroll.clear();
+                                self.followup_arm_at = Some(Instant::now() + Duration::from_millis(300));
+                                log::info!("Continuous dialog: waiting for playback reference to drain before arming VAD (preroll starts now)");
+                            }
                         }
                     } else if state == "sentence_end" {
                         // Server sends sentence_end between sentences while
@@ -751,7 +771,20 @@ impl CoreController {
                     self.followup_wait_until = None;
                     self.preroll.clear();
                     self.audio_bridge.set_local_vad(false);
-                    led::off();
+                    if self.is_realtime() {
+                        // realtime：如果这句是在旧 TTS 播放中识别出来的插话，立刻停掉旧播放，
+                        // 丢弃旧回复后续音频，等待新回复的 tts start；保持连续上行。
+                        if self.tts_playing {
+                            self.audio_bridge.flush_playback();
+                            self.tts_playing = false;
+                            self.drop_tts_audio_until_start = true;
+                            log::info!("Realtime barge-in detected by cloud STT; flushed local playback");
+                        }
+                        self.listening_active = true;
+                        self.should_mute_mic = false;
+                    } else {
+                        led::off();
+                    }
                     if self.wake_verifying {
                         self.listening_active = false;
                         let matched = is_wake_text(&text_content, &self.config.wakeword.wake_word);
@@ -763,7 +796,7 @@ impl CoreController {
                             let reason = format!("wake word not matched in \"{}\"", text_content);
                             self.reject_current_reply(&reason).await;
                         }
-                    } else {
+                    } else if !self.is_realtime() {
                         self.listening_active = false;
                         self.followup_until = None;
                     }
@@ -798,14 +831,20 @@ impl CoreController {
         }
         if !self.tts_playing {
             self.tts_playing = true;
-            self.should_mute_mic = true;
-            self.listening_active = false;
+            if self.is_realtime() {
+                // realtime：保持 listening_active 与上行不断流。
+                self.should_mute_mic = false;
+                self.listening_active = true;
+            } else {
+                self.should_mute_mic = true;
+                self.listening_active = false;
+                self.audio_bridge.set_barge_in_mode(true);
+                self.audio_bridge.set_local_vad(true);
+            }
             self.followup_until = None;
             self.followup_arm_at = None;
             self.followup_wait_until = None;
             self.preroll.clear();
-            self.audio_bridge.set_barge_in_mode(true);
-            self.audio_bridge.set_local_vad(true);
         }
         if self.state != SystemState::Speaking {
             led::off();
@@ -842,7 +881,9 @@ impl CoreController {
         self.clear_expired_rejection();
         match event {
             AudioEvent::SpeechStart => {
-                if self.tts_playing || self.should_mute_mic {
+                if self.is_realtime() {
+                    log::debug!("Ignoring local VAD in realtime mode");
+                } else if self.tts_playing || self.should_mute_mic {
                     self.handle_tts_barge_in().await;
                 } else {
                     self.handle_local_speech_start().await;
@@ -855,7 +896,8 @@ impl CoreController {
                 // 连续对话已布防：只在本地缓存环形预录，不向云端上传，等本地 VAD 检出说话。
                 // TTS 播放期间同样缓存最近 1.5s：若本地打断检测识别到近端人声，
                 // 打断播报后可以直接补发这段预录，避免吞掉用户开口的前半句。
-                if !self.listening_active && !self.rejected_reply && !crate::buttons::is_mic_muted() {
+                let realtime = self.is_realtime();
+                if !realtime && !self.listening_active && !self.rejected_reply && !crate::buttons::is_mic_muted() {
                     if self.tts_playing {
                         self.preroll.push_back(data.clone());
                         while self.preroll.len() > FOLLOWUP_PREROLL_PACKETS {
@@ -875,8 +917,9 @@ impl CoreController {
                         }
                     }
                 }
-                // Idle 时不向云端上传任何音频，避免云端把静音/环境声当成对话。
-                if !self.listening_active || self.should_mute_mic || self.tts_playing || self.rejected_reply || crate::buttons::is_mic_muted() {
+                // Idle 时不向云端上传任何音频；realtime 模式 TTS 播放期间仍然连续上传 AEC clean。
+                if !self.listening_active || self.rejected_reply || crate::buttons::is_mic_muted()
+                    || (!realtime && (self.should_mute_mic || self.tts_playing)) {
                     if self.upload_drop_count % 500 == 0 {
                         log::info!(
                             "[upload] drop audio: listening={} mute={} tts={} rejected={} mic_muted={}",
@@ -891,7 +934,7 @@ impl CoreController {
                 if self.upload_sent_count == 1 || self.upload_sent_count % 250 == 0 {
                     log::info!("[upload] sent {} opus packets ({} bytes last)", self.upload_sent_count, data.len());
                 }
-                if self.state != SystemState::Listening {
+                if self.state != SystemState::Listening && !(realtime && self.tts_playing) {
                     self.state = SystemState::Listening;
                     led::on();
                     self.broadcast_state();
@@ -910,6 +953,10 @@ impl CoreController {
     pub async fn tick(&mut self) {
         let now = Instant::now();
         self.clear_expired_rejection();
+        if self.is_realtime() {
+            // realtime 模式没有本地预录/本地 VAD/定时回 Idle，会话由云端控制。
+            return;
+        }
         if crate::buttons::is_mic_muted() {
             self.followup_arm_at = None;
             self.followup_wait_until = None;
