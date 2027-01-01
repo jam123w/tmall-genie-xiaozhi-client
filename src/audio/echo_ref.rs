@@ -115,14 +115,12 @@ impl EchoReference {
 
     /// 向当前连续播放段追加参考样本。
     ///
-    /// 同一次连续播放内**不再用每包墙钟反复校准时间线**：ALSA `pcm.delay()`
-    /// 本身有 1~3ms 抖动，之前按包做 EMA 重锚会把参考波形不断重采样/跳变，
-    /// 导致 AEC 自适应滤波器无法稳定收敛（实测麦克风/参考互相关延迟在
-    /// 12.75ms / 15.0ms 之间频繁跳变）。这里只做一次锚定，之后严格按样本
-    /// 计数推进；只有当检测到明显偏移（欠载、重新缓冲等 >6ms 的真实不连续）
-    /// 才丢弃旧参考并重新锚定到新的播放起点。
+    /// 同一次连续播放内只沿用 `start_run` 时锚定的时间线，不再用每包
+    /// `pcm.delay()` 重新校准或清空已缓存样本。ALSA 队列深度在突发写入时
+    /// 会有几十毫秒的抖动，若按它重锚并 clear，会直接把正在播放的参考段
+    /// 挖空（实测一次提示音里出现 300ms 参考静音），原厂 AEC 失去参考后
+    /// 不仅不收敛，还会把残留回声送进云端 STT。
     pub fn append_at(&self, due: Instant, mono: &[i16]) {
-        const REANCHOR_THRESHOLD_SAMPLES: f64 = 96.0; // 6ms @16k
         if mono.is_empty() {
             return;
         }
@@ -130,25 +128,13 @@ impl EchoReference {
             Ok(b) => b,
             Err(_) => return,
         };
-        if let Some(cap_due) = buf.cap_pos_at(due) {
-            let stream_offset = buf.next_index as f64;
-            let target = cap_due - stream_offset;
-            match buf.run_cap_start {
-                Some(current) if (target - current).abs() <= REANCHOR_THRESHOLD_SAMPLES => {
-                    // 正常的小抖动直接忽略，保持参考时间线连续。
-                }
-                Some(current) => {
-                    log::info!(
-                        "[echo-ref] 参考时间线检测到不连续，重新锚定: diff={:.1}ms",
-                        (target - current) * 1000.0 / buf.rate as f64
-                    );
-                    buf.samples.clear();
-                    buf.base_index = buf.next_index;
-                    buf.run_cap_start = Some(target);
-                }
-                None => {
-                    buf.run_cap_start = Some(target);
-                }
+        // 只有极端情况下还没锚定过（start_run 时 capture 还未 read 过）
+        // 才用本次 due 补锚；正常连续播放绝不改写已锚定的起点。
+        if buf.run_cap_start.is_none() && buf.pending_due.is_none() {
+            if let Some(cap_due) = buf.cap_pos_at(due) {
+                buf.run_cap_start = Some(cap_due - buf.next_index as f64);
+            } else {
+                buf.pending_due = Some(due);
             }
         }
         append_samples(&mut buf, mono);
