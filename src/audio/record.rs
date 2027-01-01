@@ -723,7 +723,11 @@ pub fn record_thread_wku(
         // 上传窗口由 wku 的 status=0 SGP 回调计时打开，窗内直接上行 AEC clean。
         // 始终把 AEC clean 送给上行编码线程：realtime 模式需要连续流，
         // 且由控制器按状态决定是否上传，不再依赖 wku 的 SGP 窗口。
-        crate::wku::send_clean_pcm(&clean_l, &clean_r);
+        // 把当前播放参考能量一并传入，播放期间采用更严格的增益门限，避免放大残余回声。
+        let ref_chunk_rms = (ref_buf.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            / OUT_FRAMES as f64)
+            .sqrt() as f32;
+        crate::wku::send_clean_pcm(&clean_l, &clean_r, ref_chunk_rms);
         total_out_frames += OUT_FRAMES as u64;
         hist_mic.extend_from_slice(&mic_l);
         hist_ref.extend_from_slice(&ref_buf);

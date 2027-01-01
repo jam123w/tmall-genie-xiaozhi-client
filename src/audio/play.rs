@@ -79,11 +79,65 @@ pub fn play_thread(
     let mut last_epoch: u64 = u64::MAX;
     let mut ref_packets: u64 = 0;
     let mut ref_frames: u64 = 0;
+    // 播放保持器：网络 TTS 包迟到或句间停顿时，用 20ms 静音帧填满 ALSA 缓冲，
+    // 避免硬件欠载进入 XRUN（EPIPE）后 prepare 清空队列导致回答断断续续。
+    let silence_frames = (actual_rate / 50).max(1) as usize; // 20ms
+    let silence_pcm: Vec<i16> = vec![0i16; silence_frames * actual_channels as usize];
+    let keepalive_target = (actual_rate as usize / 10).max(silence_frames); // 100ms 水位
 
-    while running.load(Ordering::Relaxed) {
-        // Block until we receive an audio packet (or channel closes)
-        match opus_rx.blocking_recv() {
-            Some(packet) => {
+    loop {
+        if !running.load(Ordering::Relaxed) {
+            break;
+        }
+        let packet_opt = match opus_rx.try_recv() {
+            Ok(p) => Some(p),
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                log::info!("Playback channel closed");
+                break;
+            }
+        };
+        let Some(packet) = packet_opt else {
+            let delay = pcm.delay().unwrap_or(0).max(0) as usize;
+            if delay < keepalive_target {
+                let frames = silence_frames;
+                let ch = actual_channels as usize;
+                let mut written = 0usize;
+                let mut retries = 0u32;
+                while written < frames {
+                    let off = written * ch;
+                    match io.writei(&silence_pcm[off..]) {
+                        Ok(n) => {
+                            written += n;
+                            retries = 0;
+                        }
+                        Err(e) => {
+                            log::warn!("ALSA silence write error: {}, recovering...", e);
+                            retries += 1;
+                            if pcm.prepare().is_err() || retries >= 3 {
+                                break;
+                            }
+                            reference_tap.reset();
+                        }
+                    }
+                }
+                if written > 0 {
+                    let after = pcm.delay().unwrap_or(0).max(0) as usize;
+                    let ahead = after.saturating_sub(written);
+                    reference_tap.push_interleaved(
+                        &silence_pcm[..written * actual_channels as usize],
+                        actual_channels,
+                        ahead,
+                    );
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            continue;
+        };
+        {
+            {
+                let packet = packet;
                 let current_epoch = play_epoch.load(Ordering::SeqCst);
                 // 丢弃已经被 flush 掉的旧 TTS 队列包，迅速停止旧播报。
                 if packet.epoch != current_epoch {
@@ -210,11 +264,6 @@ pub fn play_thread(
                         log::error!("Audio decode error: {}", e);
                     }
                 }
-            }
-            None => {
-                // Channel closed, exit playback
-                log::info!("Playback channel closed");
-                break;
             }
         }
     }

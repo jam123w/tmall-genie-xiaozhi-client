@@ -207,21 +207,22 @@ pub fn last_clean_raw_rms() -> f32 {
 }
 
 /// 把外部 AEC clean 的 16k 双麦 PCM（S16_LE）选优后送入 Opus 上行编码线程。
-pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
+pub fn send_clean_pcm(left: &[i16], right: &[i16], ref_rms: f32) {
     let n = left.len().min(right.len());
     if n == 0 {
         return;
     }
-    let mut energy_l = 0f64;
-    let mut energy_r = 0f64;
+    // 实测 libaiengine 的 left(clean_l) 通道 ERLE 最优（唤醒应答期间 clean_l≈96，
+    // clean_r≈459）；之前按“能量大者优先”会在播放时选到残余回声更大的 clean_r，
+    // 再被语音增益放大，导致云端把音箱自己的 TTS 当成用户说话而自问自答。
+    // 固定使用 left 通道，保证 AEC 输出最干净且通道特性稳定。
+    let chosen = &left[..n];
+    let mut energy = 0f64;
     for i in 0..n {
-        let l = left[i] as f64;
-        let r = right[i] as f64;
-        energy_l += l * l;
-        energy_r += r * r;
+        let l = chosen[i] as f64;
+        energy += l * l;
     }
-    let chosen = if energy_r > energy_l { right } else { left };
-    let rms = ((energy_l.max(energy_r) / n as f64).sqrt()) as f32;
+    let rms = ((energy / n as f64).sqrt()) as f32;
     use std::sync::atomic::Ordering;
     LAST_CLEAN_RAW_RMS_X10.store((rms * 10.0) as u32, Ordering::Relaxed);
 
@@ -241,14 +242,22 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
     floor = floor.clamp(60.0, 240.0);
     UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
 
-    let gate_low = (floor * 1.35).max(160.0);
-    let gate_high = (floor * 1.80).max(230.0);
-    let gain = if level <= gate_low {
+    let playing = ref_rms > 60.0;
+    // 播放期间：只用当前块原始 RMS 决策，并把门限抬高，残余回声（通常 90~180）
+    // 保持 1x 不放大；用户真正插话（raw > 350~400）仍会拉满增益送云端打断。
+    // 非播放期间：用平滑电平 + 正常门限，提升正常说话的可识别度。
+    let gain_level = if playing { rms } else { level };
+    let (gate_low, gate_high) = if playing {
+        ((floor * 2.0).max(260.0), (floor * 2.7).max(380.0))
+    } else {
+        ((floor * 1.35).max(160.0), (floor * 1.80).max(230.0))
+    };
+    let gain = if gain_level <= gate_low {
         1.0
-    } else if level >= gate_high {
+    } else if gain_level >= gate_high {
         UPLOAD_SPEECH_GAIN
     } else {
-        let t = (level - gate_low) / (gate_high - gate_low);
+        let t = (gain_level - gate_low) / (gate_high - gate_low);
         1.0 + (UPLOAD_SPEECH_GAIN - 1.0) * t
     };
     let mut bytes = Vec::with_capacity(n * 2);
