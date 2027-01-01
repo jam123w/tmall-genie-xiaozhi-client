@@ -186,13 +186,18 @@ static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// 原厂链路有自动增益，这里对 AEC clean 做固定 4x 提升并软限幅，避免云端 STT
 /// 与本地连续对话 VAD 因电平过低听不到人声。提示音已被 AEC 消到 ~10~50 RMS，
 /// 放大后仍低于噪声门限，不会重新触发误识。
-const UPLOAD_GAIN: f32 = 4.0;
+const UPLOAD_NOISE_GAIN: f32 = 2.0;
+const UPLOAD_SPEECH_GAIN: f32 = 12.0;
+const UPLOAD_GATE_LOW_RMS: f32 = 120.0;
+const UPLOAD_GATE_HIGH_RMS: f32 = 260.0;
 
 /// 把外部 AEC clean 的 16k 双麦 PCM（S16_LE）选优后送入 Opus 上行编码线程。
 ///
 /// 原厂 AEC 的两路输出在提示音期间对近端人声的保留差异很大（同一句话左右
 /// 声道 RMS 可能相差 3~4 倍，差的一路会把人声压成噪声），所以每个 32ms 块
-/// 选择能量更大的一路作为上行输入，再做 4x 增益与软限幅。
+/// 选择能量更大的一路作为上行输入；再按块 RMS 做噪声门 + 12x 语音提升
+/// （底噪 ~80-100 RMS 只放 2x，语音 250+ RMS 提到 3000+，让云端 STT 的
+/// 服务端 VAD 能稳定触发），最后软限幅。
 pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
     let n = left.len().min(right.len());
     if n == 0 {
@@ -207,9 +212,18 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
         energy_r += r * r;
     }
     let chosen = if energy_r > energy_l { right } else { left };
+    let rms = ((energy_l.max(energy_r) / n as f64).sqrt()) as f32;
+    let gain = if rms <= UPLOAD_GATE_LOW_RMS {
+        UPLOAD_NOISE_GAIN
+    } else if rms >= UPLOAD_GATE_HIGH_RMS {
+        UPLOAD_SPEECH_GAIN
+    } else {
+        let t = (rms - UPLOAD_GATE_LOW_RMS) / (UPLOAD_GATE_HIGH_RMS - UPLOAD_GATE_LOW_RMS);
+        UPLOAD_NOISE_GAIN + (UPLOAD_SPEECH_GAIN - UPLOAD_NOISE_GAIN) * t
+    };
     let mut bytes = Vec::with_capacity(n * 2);
     for &v in &chosen[..n] {
-        let ax = (v as f32 * UPLOAD_GAIN).abs();
+        let ax = (v as f32 * gain).abs();
         let y = if ax <= 24000.0 {
             ax
         } else {
