@@ -46,7 +46,9 @@ impl LocalSpeechVad {
                 self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
                 self.noise_floor = self.noise_floor.clamp(30.0, 900.0);
             }
-            let threshold = (self.noise_floor * 3.0).max(500.0);
+            // 上行链路带 4x 增益后，安静底噪约 250~400，正常说话约 800~1500；
+            // 用底噪 1.8 倍（下限 500）即可可靠检出低音量说话，又不被底噪波动误触发。
+            let threshold = (self.noise_floor * 1.8).max(500.0);
             if rms > threshold {
                 self.above_count = self.above_count.saturating_add(1);
                 if self.above_count >= 3 {
@@ -59,7 +61,7 @@ impl LocalSpeechVad {
                 self.above_count = 0;
             }
         } else {
-            let threshold = (self.noise_floor * 2.0).max(350.0);
+            let threshold = (self.noise_floor * 1.35).max(320.0);
             if rms < threshold {
                 self.below_count = self.below_count.saturating_add(1);
                 if self.below_count >= 25 {

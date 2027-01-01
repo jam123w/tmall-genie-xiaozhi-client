@@ -30,6 +30,10 @@ const LIB_PATHS: &[&str] = &[
 /// `param = { frameSize = 256; TAPS = 4; };`
 /// `input = { wavChan = 4; micNum = 2; refNum = 1; fs = 16000; };`
 const AEC_CONFIG_BIN: &[u8] = include_bytes!("aec_factory_cfg.bin");
+/// 开机预热样本：本机真实播放回声（mic_l, mic_r, ref，16 kHz S16LE，0.4 秒）。
+/// 原厂 AEC 冷启动需要约 150ms 才能收敛，首次唤醒提示音开头会漏出回声；
+/// 启动时先喂入这段实测回声对，让自适应滤波器在第一次播放前就收敛。
+const AEC_WARMUP_PCM: &[u8] = include_bytes!("aec_warmup.pcm");
 const CFG_TMP_PATH: &str = "/tmp/xiaozhi_aec_factory.bin";
 const CFG_DATA_PATH: &str = "/data/xiaozhi/aec_factory_cfg.bin";
 
@@ -162,7 +166,7 @@ impl FactoryAec {
             wav_chan,
             mic_num
         );
-        Ok(Self {
+        let mut aec = Self {
             lib,
             state,
             framesize: fsz,
@@ -173,7 +177,41 @@ impl FactoryAec {
             pop_r: vec![0i16; fsz],
             feed_errors: 0,
             run_errors: 0,
-        })
+        };
+        aec.warm_up();
+        Ok(aec)
+    }
+
+    /// 用嵌入的本机实测回声对预热自适应滤波器，避免首次播放冷启动漏回声。
+    fn warm_up(&mut self) {
+        const CH: usize = 3;
+        let total_frames = AEC_WARMUP_PCM.len() / (CH * 2);
+        if total_frames == 0 {
+            return;
+        }
+        let block = 512usize.min(total_frames);
+        let mut ml = vec![0i16; block];
+        let mut mr = vec![0i16; block];
+        let mut rf = vec![0i16; block];
+        let mut cl = vec![0i16; block];
+        let mut cr = vec![0i16; block];
+        let mut pos = 0usize;
+        while pos < total_frames {
+            let n = (total_frames - pos).min(block);
+            for i in 0..n {
+                let o = (pos + i) * CH * 2;
+                ml[i] = i16::from_le_bytes([AEC_WARMUP_PCM[o], AEC_WARMUP_PCM[o + 1]]);
+                mr[i] = i16::from_le_bytes([AEC_WARMUP_PCM[o + 2], AEC_WARMUP_PCM[o + 3]]);
+                rf[i] = i16::from_le_bytes([AEC_WARMUP_PCM[o + 4], AEC_WARMUP_PCM[o + 5]]);
+            }
+            self.process(&ml[..n], &mr[..n], &rf[..n], &mut cl[..n], &mut cr[..n]);
+            pos += n;
+        }
+        log::info!(
+            "[aec-factory] warm-up 完成: {} 帧 ({} ms) 实测回声对已预热滤波器",
+            total_frames,
+            total_frames * 1000 / 16_000
+        );
     }
 
     /// Feed one capture block (usually 512 frames = 32 ms). The factory engine

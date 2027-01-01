@@ -182,11 +182,24 @@ pub fn upload_window_open() -> bool {
 
 static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// 上行人声增益：本机麦克风灵敏度较低（正常说话 clean RMS 仅约 200~300），
+/// 原厂链路有自动增益，这里对 AEC clean 做固定 4x 提升并软限幅，避免云端 STT
+/// 与本地连续对话 VAD 因电平过低听不到人声。提示音已被 AEC 消到 ~10~50 RMS，
+/// 放大后仍低于噪声门限，不会重新触发误识。
+const UPLOAD_GAIN: f32 = 4.0;
+
 /// 把外部 AEC clean 的 16k 单声道 PCM（S16_LE）送入 Opus 上行编码线程。
 pub fn send_clean_pcm(samples: &[i16]) {
     let mut bytes = Vec::with_capacity(samples.len() * 2);
     for &v in samples {
-        bytes.extend_from_slice(&v.to_le_bytes());
+        let ax = (v as f32 * UPLOAD_GAIN).abs();
+        let y = if ax <= 24000.0 {
+            ax
+        } else {
+            (24000.0 + (ax - 24000.0) * 0.25).min(32767.0)
+        };
+        let out = (if v >= 0 { y } else { -y }) as i16;
+        bytes.extend_from_slice(&out.to_le_bytes());
     }
     if let Ok(guard) = channels_cell().lock() {
         if let Some(ch) = guard.as_ref() {
