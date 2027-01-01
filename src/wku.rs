@@ -151,6 +151,42 @@ extern "C" fn on_wku(data: *const c_char, len: c_int, status: c_int) {
     }
 }
 
+/// 记录线程把硬件回环参考 ch3 的每 50ms RMS 上报到这里；
+/// 仅当 >40（静默底噪约 20~30、播放时约 400~900）时刷新“扬声器正在出声”时间戳。
+/// 上行增益用它判断播放窗口：播放期间固定 1x，避免把提示音残余放大后送给云端。
+static PLAYBACK_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn note_hw_ref_rms(hw_ref_rms: f32) {
+    if hw_ref_rms > 40.0 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        PLAYBACK_LAST_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn playback_active() -> bool {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = PLAYBACK_LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
+    last != 0 && now_ms.saturating_sub(last) <= 250
+}
+
+/// 上行自适应噪声门 + 语音提升（与 v1.4.29 之前经过验证的上行增益逻辑一致，
+/// 但现在输入换成原厂 libace 处理后的 SGP PCM，且用硬件 ch3 回环判断播放状态）：
+///   - 底噪（SGP 约 38~60 RMS）保持 1x；
+///   - 非播放期间，语音帧（SGP 实测 300~1000 RMS）平滑后越过 140/210 门限提升到 16x 并软限幅；
+///   - 播放期间（含唤醒应答/TTS 回声残余，实测 1s RMS 约 66~110、单块偶发到 200~400）
+///     固定 1x，保证提示音残余不会被放大成云端可识别的人声。
+const UPLOAD_SPEECH_GAIN: f32 = 16.0;
+/// 噪声底估计（RMS*10 存成整数），只在安静帧上缓慢更新。
+static UPLOAD_NOISE_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(450);
+/// 平滑后的信号电平（RMS*10）。
+static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(450);
+
 /// SGP 回调：status==0 是原厂 wku + libace 已完成波束形成/AEC/降噪后的
 /// 连续 16k 单声道 SGP PCM（每块约 1024 字节 = 512 样本 = 32ms）。
 ///
@@ -189,6 +225,51 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     }
     let rms = (sum / count as f64).sqrt() as f32;
 
+    // 平滑电平与噪声底（块级 32ms），用于非播放窗口的语音增益门限。
+    let mut level = UPLOAD_LEVEL_X10.load(Ordering::Relaxed) as f32 / 10.0;
+    level = level * 0.70 + rms * 0.30;
+    UPLOAD_LEVEL_X10.store((level * 10.0) as u32, Ordering::Relaxed);
+    let mut floor = UPLOAD_NOISE_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
+    if level < floor * 1.40 {
+        floor = floor * 0.98 + level * 0.02;
+    } else if level < floor * 1.80 {
+        floor = floor * 0.997 + level * 0.003;
+    }
+    floor = floor.clamp(35.0, 200.0);
+    UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
+
+    let playing = playback_active();
+    let gain_level = if playing { rms } else { level };
+    let (gate_low, gate_high) = if playing {
+        (0.0, 0.0)
+    } else {
+        // 实测 SGP 底噪 ~40~60；安静说话块峰值 300~500，正常说话 500~1000。
+        ((floor * 1.50).max(140.0), (floor * 2.00).max(210.0))
+    };
+    let gain = if playing {
+        1.0
+    } else if gain_level <= gate_low {
+        1.0
+    } else if gain_level >= gate_high {
+        UPLOAD_SPEECH_GAIN
+    } else {
+        let t = (gain_level - gate_low) / (gate_high - gate_low);
+        1.0 + (UPLOAD_SPEECH_GAIN - 1.0) * t
+    };
+    // 软限幅：16x 后超过 24000 的部分按 4:1 压缩，绝对峰值不超过 32767。
+    let mut out_bytes = Vec::with_capacity(bytes.len());
+    for pair in bytes.chunks_exact(2) {
+        let v = i16::from_le_bytes([pair[0], pair[1]]) as f32;
+        let ax = (v * gain).abs();
+        let y = if ax <= 24000.0 {
+            ax
+        } else {
+            (24000.0 + (ax - 24000.0) * 0.25).min(32767.0)
+        };
+        let out = (if v >= 0.0 { y } else { -y }) as i16;
+        out_bytes.extend_from_slice(&out.to_le_bytes());
+    }
+
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -198,7 +279,7 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     if let Ok(guard) = channels_cell().lock() {
         if let Some(ch) = guard.as_ref() {
             match ch.sgp_tx.try_send(SgpChunk {
-                bytes: bytes.to_vec(),
+                bytes: out_bytes,
                 raw_rms: rms,
             }) {
                 Ok(_) => {}

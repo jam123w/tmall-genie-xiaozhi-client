@@ -200,6 +200,8 @@ impl AudioBridge {
                     let mut sgp_msgs: u64 = 0;
                     let mut sgp_sq: f64 = 0.0;
                     let mut sgp_n: u64 = 0;
+                    let mut sgp_raw_sq: f64 = 0.0;
+                    let mut sgp_raw_n: u64 = 0;
                     while let Ok(chunk) = sgp_rx.recv() {
                         let bytes = chunk.bytes;
                         let raw_rms = chunk.raw_rms;
@@ -230,6 +232,9 @@ impl AudioBridge {
                                 dump = None;
                             }
                         }
+                        let chunk_n = (bytes.len() / 2) as u64;
+                        sgp_raw_sq += (raw_rms as f64) * (raw_rms as f64) * chunk_n as f64;
+                        sgp_raw_n += chunk_n;
                         pending.reserve(bytes.len() / 2);
                         for pair in bytes.chunks_exact(2) {
                             let v = i16::from_le_bytes([pair[0], pair[1]]);
@@ -241,9 +246,16 @@ impl AudioBridge {
                         sgp_msgs += 1;
                         if sgp_msgs % 32 == 0 && sgp_n > 0 {
                             let rms = (sgp_sq / sgp_n as f64).sqrt();
-                            log::info!("[sgp] rms={:.0}", rms);
+                            let raw = if sgp_raw_n > 0 {
+                                (sgp_raw_sq / sgp_raw_n as f64).sqrt()
+                            } else {
+                                0.0
+                            };
+                            log::info!("[sgp] rms={:.0} raw_rms={:.0}", rms, raw);
                             sgp_sq = 0.0;
                             sgp_n = 0;
+                            sgp_raw_sq = 0.0;
+                            sgp_raw_n = 0;
                         }
                         if !vad_on {
                             local_vad.reset();

@@ -446,6 +446,7 @@ pub fn record_thread_wku(
         let hw_ref_rms = (block_sq[3] / FRAMES as f64).sqrt() as f32;
         // ch3 静默底噪约 20~30 RMS、播放时约 600~1000 RMS；>40 视为扬声器正在出声。
         // 用实际硬件回环参考（含 ALSA 排队/余音）驱动连续对话的 ref_quiet_for_ms。
+        crate::wku::note_hw_ref_rms(hw_ref_rms);
         if hw_ref_rms > 40.0 {
             super::echo_ref::mark_ref_level(hw_ref_rms);
         }
