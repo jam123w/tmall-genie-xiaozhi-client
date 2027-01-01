@@ -218,11 +218,11 @@ static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 static UPLOAD_AGC_GAIN_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
 /// 播放期间 AEC 残余回声底噪（RMS*10），用于区分残余回声和真人插话/唤醒应答期间开口。
 static PLAY_ECHO_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900);
-/// 语音门控状态：hang 句内保持块数（16 块≈512ms），armed 是否处于一句话中。
+/// 语音门控状态：hang 句内保持块数（24 块≈768ms），armed 是否处于一句话中。
 static VOICE_HANG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static VOICE_ARMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// 5 块≈160ms 平滑的快速包络（RMS*10），用于区分持续语音与环境噪声波动。
-static UPLOAD_FAST_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2400);
+/// 慢速平滑包络（0.9/0.1，等效约 160~320ms 窗口，RMS*10），用于区分持续语音与环境噪声瞬时尖峰。
+static UPLOAD_SLOW_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2400);
 /// 连续满足起始门限的块数（要求 4 块≈128ms 持续超门限，抑制瞬时噪声尖峰误触发）。
 static VOICE_START_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -276,7 +276,7 @@ pub fn set_capture_high_gain(enabled: bool) {
     PLAY_ECHO_FLOOR_X10.store(900, Ordering::Relaxed);
     VOICE_HANG.store(0, Ordering::Relaxed);
     VOICE_ARMED.store(0, Ordering::Relaxed);
-    UPLOAD_FAST_X10.store(floor, Ordering::Relaxed);
+    UPLOAD_SLOW_X10.store(floor, Ordering::Relaxed);
     VOICE_START_HITS.store(0, Ordering::Relaxed);
     log::info!(
         "[mic-gain] PGA1/PGA2_setting -> {} (high={}, ok={})",
@@ -330,9 +330,9 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     let mut level = UPLOAD_LEVEL_X10.load(Ordering::Relaxed) as f32 / 10.0;
     level = level * 0.70 + rms * 0.30;
     UPLOAD_LEVEL_X10.store((level * 10.0) as u32, Ordering::Relaxed);
-    let mut fast = UPLOAD_FAST_X10.load(Ordering::Relaxed) as f32 / 10.0;
-    fast = fast * 0.50 + rms * 0.50;
-    UPLOAD_FAST_X10.store((fast * 10.0) as u32, Ordering::Relaxed);
+    let mut slow = UPLOAD_SLOW_X10.load(Ordering::Relaxed) as f32 / 10.0;
+    slow = slow * 0.90 + rms * 0.10;
+    UPLOAD_SLOW_X10.store((slow * 10.0) as u32, Ordering::Relaxed);
     let mut floor = UPLOAD_NOISE_FLOOR_X10.load(Ordering::Relaxed) as f32 / 10.0;
     let gain = if playing {
         // 播放期间 libace 后 AEC 残余约 60~130 RMS，远低于真人正常说话（实测唤醒应答期间
@@ -362,32 +362,31 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
             next
         }
     } else {
-        // 非播放期：基于 160ms 快速包络的双门限整句门控 + 句内平滑包络 AGC。
-        // v1.4.41 实测：正常说话 SGP 原始块 RMS 大多只有 300~500，瞬时门限 550 只在
-        // 个别响亮音节才打开，整句被切成 0.5s 碎片上传（抓包只有 0.5s 活动段），
-        // 云端只能识别出“明天不人去/嗯妈”这类碎片幻觉。
-        // 现在改用持续包络判断语音：环境底噪 1s 平均约 180~280，160ms 包络稳定在底噪附近；
-        // 说话时包络会持续超过 1.38×底噪（或单块明显尖峰>1.75×底噪），连续 4 块才起始；
-        // 句内只要包络仍高于 1.20×底噪或单块>1.55×底噪就续句，并保留 16 块≈512ms
-        // 拖尾，跨过音节/换气停顿，避免句子被硬切成碎片；句末拖尾结束回 0.02 近静音，
-        // 给云端 VAD 明确断句点。
+        // 非播放期：慢包络整句门控 + 句内平滑包络 AGC。
+        // v1.4.42 实测教训：用 0.5/0.5 快包络 + 低门限会把 1~2 个块的噪声尖峰当成语音，
+        // 空闲时每隔几秒误开一次门并放大底噪到 1500~2000，云端 VAD 长时间得不到静音，
+        // 整段会话既不返回 STT，最后只回一句“好像没人理我了”。
+        // 改为 0.9/0.1 慢包络（约 160~320ms 窗）：环境底噪 170~200 时慢包络稳定在 180~210，
+        // 单/双块 300~450 的噪声尖峰拉不动慢包络；正常语音（块 350~700 连续 0.5s 以上）
+        // 可在 3 块≈96ms 内把慢包络推过 1.45×底噪并起始。
+        // 句内保持门限 1.20×底噪（或单块 >1.75×底噪），拖尾 24 块≈768ms；
+        // 加上慢包络自身衰减，句末总拖尾约 0.9~1.3s 后回到 0.02 近静音，
+        // 足以跨过词间停顿不切碎整句，同时随后给云端 VAD 明确断句静音。
         let hang0 = VOICE_HANG.load(Ordering::Relaxed);
         let mut floor_now = floor;
-        if hang0 == 0 && rms < floor_now * 1.50 {
+        if hang0 == 0 && rms < floor_now * 1.35 {
             floor_now = (floor_now * 0.95 + rms * 0.05).clamp(120.0, 360.0);
             floor = floor_now;
             UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
         }
-        let start_gate = (floor_now * 1.38).max(250.0);
-        let peak_gate = (floor_now * 1.75).max(360.0);
-        let hold_gate = (floor_now * 1.20).max(230.0);
-        let hold_peak = (floor_now * 1.55).max(310.0);
+        let start_gate = (floor_now * 1.45).max(240.0);
+        let hold_gate = (floor_now * 1.20).max(205.0);
+        let hold_peak = (floor_now * 1.75).max(300.0);
         let mut hang = hang0;
         let mut armed = VOICE_ARMED.load(Ordering::Relaxed) != 0;
-        let start_hit = fast >= start_gate || rms >= peak_gate;
         if armed {
-            if fast >= hold_gate || rms >= hold_peak {
-                hang = 16;
+            if slow >= hold_gate || rms >= hold_peak {
+                hang = 24;
             } else if hang > 0 {
                 hang -= 1;
             }
@@ -396,22 +395,22 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
                 VOICE_ARMED.store(0, Ordering::Relaxed);
                 VOICE_START_HITS.store(0, Ordering::Relaxed);
                 log::info!(
-                    "[gate] end rms={:.0} fast={:.0} floor={:.0}",
-                    rms, fast, floor_now
+                    "[gate] end rms={:.0} slow={:.0} floor={:.0}",
+                    rms, slow, floor_now
                 );
             }
         } else {
-            if start_hit {
+            if slow >= start_gate {
                 let hits = VOICE_START_HITS.load(Ordering::Relaxed) + 1;
                 VOICE_START_HITS.store(hits, Ordering::Relaxed);
-                if hits >= 4 {
+                if hits >= 3 {
                     armed = true;
-                    hang = 16;
+                    hang = 24;
                     VOICE_ARMED.store(1, Ordering::Relaxed);
                     VOICE_START_HITS.store(0, Ordering::Relaxed);
                     log::info!(
-                        "[gate] start rms={:.0} fast={:.0} floor={:.0}",
-                        rms, fast, floor_now
+                        "[gate] start rms={:.0} slow={:.0} floor={:.0}",
+                        rms, slow, floor_now
                     );
                 }
             } else {
@@ -430,7 +429,10 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
             }
             .clamp(1.0, UPLOAD_MAX_GAIN);
             UPLOAD_AGC_GAIN_X10.store((next * 10.0) as u32, Ordering::Relaxed);
-            next
+            // 连续软衰减：句内按慢包络相对底噪的比例平滑输出（音节间隙只衰减几 dB，不切零），
+            // 句末慢包络回落到约 1.05×底噪时平滑压到 0.02，约 0.6s 内给云端干净静音。
+            let vf = ((slow - floor_now * 1.05) / (floor_now * 0.55)).clamp(0.02, 1.0);
+            next * vf
         } else {
             UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
             UPLOAD_IDLE_GAIN
