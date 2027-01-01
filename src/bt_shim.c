@@ -20,6 +20,18 @@ static int (*p_gap_btstart)(const char*, int) = NULL;
 static int (*p_gap_power)(uint8_t*) = NULL;
 static int (*p_gap_mode)(void) = NULL;
 static int (*p_gap_set_name)(const char*) = NULL;
+static int (*p_gap_base_init)(void*, void*) = NULL;
+
+// a_mtkapi_gap_bt_base_init 需要一个 16 槽（64 字节）回调表，对应 MTK
+// middleware 的 MTKRPCAPI_BT_APP_GAP_CB_FUNC_T。本客户端只做本地开关/可发现，
+// 不消费配对、扫描结果等异步事件，全部用空桩占位即可。
+static void bt_gap_cb_stub(void) {}
+static void (*g_gap_callbacks[16])(void) = {
+    bt_gap_cb_stub, bt_gap_cb_stub, bt_gap_cb_stub, bt_gap_cb_stub,
+    bt_gap_cb_stub, bt_gap_cb_stub, bt_gap_cb_stub, bt_gap_cb_stub,
+    bt_gap_cb_stub, bt_gap_cb_stub, bt_gap_cb_stub, bt_gap_cb_stub,
+    bt_gap_cb_stub, bt_gap_cb_stub, bt_gap_cb_stub, bt_gap_cb_stub,
+};
 
 static int load_lib_locked(void) {
     if (g_lib) return 0;
@@ -34,7 +46,9 @@ static int load_lib_locked(void) {
     *(void**)(&p_gap_power) = dlsym(h, "a_mtkapi_bt_gap_get_power_status");
     *(void**)(&p_gap_mode) = dlsym(h, "a_mtkapi_bt_gap_get_mode");
     *(void**)(&p_gap_set_name) = dlsym(h, "a_mtkapi_bt_gap_set_name");
+    *(void**)(&p_gap_base_init) = dlsym(h, "a_mtkapi_gap_bt_base_init");
     if (!p_service_init || !p_gap_on_off || !p_set_conn_disc) return -11;
+    if (!p_gap_base_init) return -13;
 
     g_lib = h;
     return 0;
@@ -45,6 +59,13 @@ static int ensure_init_locked(int wait_ms) {
     if (rc != 0) return rc;
     if (!g_initialized) {
         p_service_init();
+        // 必须走 GAP base init，6627_btservice 才会把 g_fg_bt_base_init 置 1
+        // 并创建 GAP 接口；否则 on_off(1) 后 power 永远为 0，set_name 也会
+        // 报 "Failed to get GAP interface"。回调表必须在调用期间保持有效。
+        int rb = p_gap_base_init((void*)g_gap_callbacks, NULL);
+        fprintf(stderr, "[bt_shim] gap_base_init rc=%d\n", rb);
+        fflush(stderr);
+        if (rb != 0) return -14;
         if (wait_ms > 0) usleep((useconds_t)wait_ms * 1000);
         g_initialized = 1;
     }
@@ -91,60 +112,31 @@ static void set_local_name_locked(const char* name) {
     }
 }
 
-// Warm up the MTK RPC client in a background thread at startup.
-int bt_shim_init(void) {
-    pthread_mutex_lock(&g_lock);
-    int rc = ensure_init_locked(800);
-    pthread_mutex_unlock(&g_lock);
-    return rc;
-}
-
-int bt_shim_set_enabled(int on) {
-    pthread_mutex_lock(&g_lock);
-    int rc = ensure_init_locked(0);
-    if (rc != 0) { pthread_mutex_unlock(&g_lock); return rc; }
-    log_bt_state_locked("before set_enabled");
-    if (on && g_on_requested) { pthread_mutex_unlock(&g_lock); return 0; }
-    if (!on && !g_on_requested) { pthread_mutex_unlock(&g_lock); return 0; }
-    int r = p_gap_on_off(on ? 1 : 0);
-    fprintf(stderr, "[bt_shim] on_off(%d) rc=%d\n", on ? 1 : 0, r);
-    fflush(stderr);
-    if (r == 0) {
-        g_on_requested = on ? 1 : 0;
-    }
-    if (r == 0 && on) {
-        // on_off 内部已经等待 middleware 电源标志；状态查询在本固件可能只返回
-        // RPC 状态而不写回电源字节，所以这里轮询仅用于诊断，不能因此判失败。
-        int wp = wait_power_locked(1, 1200);
-        log_bt_state_locked("after on_off(1)");
-        if (wp != 0) usleep(600000);
-        set_local_name_locked("方糖");
-    }
-    pthread_mutex_unlock(&g_lock);
-    return r;
-}
-
-// Enable Bluetooth if needed, switch the server to PAIRING mode and make the
-// adapter connectable + discoverable (same sequence as original GapImpl).
-int bt_shim_enter_pairing_mode(void) {
-    pthread_mutex_lock(&g_lock);
-    int rc = ensure_init_locked(0);
-    if (rc != 0) { pthread_mutex_unlock(&g_lock); return rc; }
-
-    int r = 0;
-    log_bt_state_locked("before pairing");
-    if (power_is_on_locked() != 1) {
-        r = p_gap_on_off(1);
-        fprintf(stderr, "[bt_shim] pairing on_off(1) rc=%d\n", r);
-        fflush(stderr);
-        if (r != 0) { pthread_mutex_unlock(&g_lock); return r; }
+// 确保蓝牙电源已开启。GAP 正常初始化后 a_mtkapi_bt_gap_get_power_status
+// 能读回真实状态；on_off(1) 会阻塞到协议栈上电完成（约 1.5s）。
+static int ensure_power_on_locked(void) {
+    if (power_is_on_locked() == 1) {
         g_on_requested = 1;
-        // 不在状态查询上提前返回：即使 raw_st 一直读不到 1，也继续切
-        // PAIRING/scanmode，靠下面的日志和重试确认真正结果。
-        int wp = wait_power_locked(1, 1200);
-        log_bt_state_locked("after pairing on_off");
-        if (wp != 0) usleep(600000);
+        return 0;
     }
+    int r = p_gap_on_off(1);
+    fprintf(stderr, "[bt_shim] on_off(1) rc=%d\n", r);
+    fflush(stderr);
+    if (r != 0) return r;
+    g_on_requested = 1;
+    int wp = wait_power_locked(1, 3000);
+    log_bt_state_locked("after on_off(1)");
+    if (wp != 0) {
+        fprintf(stderr, "[bt_shim] power did not turn on within 3000ms\n");
+        fflush(stderr);
+        return -15;
+    }
+    return 0;
+}
+
+// 设置蓝牙名并切入 PAIRING + 可连接/可发现（scanmode=2）。
+static int make_discoverable_locked(void) {
+    int r = 0;
     set_local_name_locked("方糖");
     if (p_gap_btstart) {
         int rs = p_gap_btstart("PAIRING", 0);
@@ -164,7 +156,53 @@ int bt_shim_enter_pairing_mode(void) {
         usleep(500000);
     }
     if (rd != 0) r = rd;
-    log_bt_state_locked("after pairing");
+    log_bt_state_locked("after discoverable");
+    return r;
+}
+
+// Warm up the MTK RPC client in a background thread at startup.
+int bt_shim_init(void) {
+    pthread_mutex_lock(&g_lock);
+    int rc = ensure_init_locked(800);
+    pthread_mutex_unlock(&g_lock);
+    return rc;
+}
+
+int bt_shim_set_enabled(int on) {
+    pthread_mutex_lock(&g_lock);
+    int rc = ensure_init_locked(0);
+    if (rc != 0) { pthread_mutex_unlock(&g_lock); return rc; }
+    log_bt_state_locked("before set_enabled");
+    int r = 0;
+    if (!on) {
+        if (power_is_on_locked() != 1 && !g_on_requested) {
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+        r = p_gap_on_off(0);
+        fprintf(stderr, "[bt_shim] on_off(0) rc=%d\n", r);
+        fflush(stderr);
+        if (r == 0) g_on_requested = 0;
+        pthread_mutex_unlock(&g_lock);
+        return r;
+    }
+    // “打开蓝牙”也直接进入 PAIRING + 可发现，手机才能搜到“方糖”；
+    // 即使之前已打开过也重新广播一次（不因 g_on_requested 短路）。
+    r = ensure_power_on_locked();
+    if (r == 0) r = make_discoverable_locked();
+    pthread_mutex_unlock(&g_lock);
+    return r;
+}
+
+// Enable Bluetooth if needed, switch the server to PAIRING mode and make the
+// adapter connectable + discoverable (same sequence as original GapImpl).
+int bt_shim_enter_pairing_mode(void) {
+    pthread_mutex_lock(&g_lock);
+    int rc = ensure_init_locked(0);
+    if (rc != 0) { pthread_mutex_unlock(&g_lock); return rc; }
+    log_bt_state_locked("before pairing");
+    int r = ensure_power_on_locked();
+    if (r == 0) r = make_discoverable_locked();
     pthread_mutex_unlock(&g_lock);
     return r;
 }

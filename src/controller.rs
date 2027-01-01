@@ -1351,7 +1351,9 @@ fn parse_bluetooth_command(text: &str) -> Option<BluetoothCommand> {
     {
         return Some(BluetoothCommand::Off);
     }
-    if norm.contains("配对") {
+    // STT 常把“打开蓝牙配网”识别成“打开蓝牙配网/打开蓝牙网”，
+    // 这些说法都应按配对（可发现）模式处理。
+    if norm.contains("配对") || norm.contains("配网") || norm.contains("蓝牙网") {
         return Some(BluetoothCommand::Pairing);
     }
     if ["打开", "开启", "开一下", "开蓝牙", "把蓝牙开", "蓝牙开"]
