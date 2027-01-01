@@ -218,8 +218,7 @@ static UPLOAD_LEVEL_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 static UPLOAD_AGC_GAIN_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
 /// 播放期间 AEC 残余回声底噪（RMS*10），用于区分残余回声和真人插话/唤醒应答期间开口。
 static PLAY_ECHO_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900);
-/// 语音硬门控状态：onset 连续超门限块数，hang 句内保持块数（8 块≈256ms），armed 是否处于一句话中。
-static VOICE_ONSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 语音门控状态：hang 句内保持块数（8 块≈256ms），armed 是否处于一句话中。
 static VOICE_HANG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static VOICE_ARMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -271,7 +270,6 @@ pub fn set_capture_high_gain(enabled: bool) {
     UPLOAD_LEVEL_X10.store(floor, Ordering::Relaxed);
     UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
     PLAY_ECHO_FLOOR_X10.store(900, Ordering::Relaxed);
-    VOICE_ONSET.store(0, Ordering::Relaxed);
     VOICE_HANG.store(0, Ordering::Relaxed);
     VOICE_ARMED.store(0, Ordering::Relaxed);
     log::info!(
@@ -355,56 +353,51 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
             next
         }
     } else {
-        // 非播放期采用硬门控：环境噪声（实测唤醒后 1s 平均 280~400，瞬时峰值更高）
-        // 永远输出 0.02 倍近静音；只有连续 2 个 32ms 块超过高声门限才算进入一句话，
-        // 句内低于低声门限时输出 0.70 倍原始底噪（约 200 RMS）而不是放大，
-        // 句末 8 块≈256ms 后彻底回到近静音，给云端 VAD 明确的停顿。
+        // 非播放期：整句门控 + 句内平滑包络 AGC。
+        // 1) 现场环境底噪 1s 平均约 180~340，瞬时峰值可到 500+；只有峰值超过
+        //    max(1.9*底噪, 550) 才认为句子开始/继续，环境噪声永远输出 0.02 倍近静音。
+        // 2) 句子开始后不再逐块硬切，整句所有块都按同一平滑包络增益输出，保留语音波形和音节；
+        //    最后一个超门限块后保持 8 块≈256ms，然后回到近静音，给云端 VAD 明确停顿。
         let hang0 = VOICE_HANG.load(Ordering::Relaxed);
-        if hang0 == 0 {
-            if rms < floor {
-                floor = floor * 0.90 + rms * 0.10;
-            } else {
-                floor = floor * 0.95 + rms * 0.05;
-            }
-            floor = floor.clamp(120.0, 450.0);
+        let mut floor_now = floor;
+        if hang0 == 0 && rms < floor_now * 1.80 {
+            floor_now = (floor_now * 0.90 + rms * 0.10).clamp(120.0, 450.0);
+            floor = floor_now;
             UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
         }
-        let gate_low = (floor * 1.30).max(300.0);
-        let gate_high = (floor * 1.60).max(450.0);
+        let gate_high = (floor_now * 1.90).max(550.0);
         let mut hang = hang0;
         let mut armed = VOICE_ARMED.load(Ordering::Relaxed) != 0;
         if rms >= gate_high {
-            let onset = VOICE_ONSET.fetch_add(1, Ordering::Relaxed) + 1;
-            if onset >= 2 {
-                armed = true;
-                VOICE_ARMED.store(1, Ordering::Relaxed);
-            }
-        } else {
-            VOICE_ONSET.store(0, Ordering::Relaxed);
-        }
-        if armed {
-            if rms >= gate_low {
-                hang = 8;
-            } else if hang > 0 {
+            armed = true;
+            hang = 8;
+            VOICE_ARMED.store(1, Ordering::Relaxed);
+        } else if armed {
+            if hang > 0 {
                 hang -= 1;
-            } else {
+            }
+            if hang == 0 {
                 armed = false;
                 VOICE_ARMED.store(0, Ordering::Relaxed);
             }
         }
         VOICE_HANG.store(hang, Ordering::Relaxed);
-        let gain = if armed && hang > 0 {
-            if rms >= gate_low {
-                (UPLOAD_TARGET_RMS / rms.max(1.0)).clamp(1.0, UPLOAD_MAX_GAIN)
+        if armed && hang > 0 {
+            // level 是 0.7/0.3 平滑后的包络，用它算增益避免逐块瞬变造成调制失真。
+            let agc = (UPLOAD_TARGET_RMS / level.max(1.0)).clamp(1.0, UPLOAD_MAX_GAIN);
+            let cur = UPLOAD_AGC_GAIN_X10.load(Ordering::Relaxed) as f32 / 10.0;
+            let next = if agc > cur {
+                cur * 0.50 + agc * 0.50
             } else {
-                // 句内短暂停：保留原始电平不放大，避免把停顿底噪拉到 2000+
-                0.70
+                cur * 0.80 + agc * 0.20
             }
+            .clamp(1.0, UPLOAD_MAX_GAIN);
+            UPLOAD_AGC_GAIN_X10.store((next * 10.0) as u32, Ordering::Relaxed);
+            next
         } else {
+            UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
             UPLOAD_IDLE_GAIN
-        };
-        UPLOAD_AGC_GAIN_X10.store((gain * 10.0) as u32, Ordering::Relaxed);
-        gain
+        }
     };
     // 软限幅：AGC 后超过 24000 的部分按 4:1 压缩，绝对峰值不超过 32767。
     let mut out_bytes = Vec::with_capacity(bytes.len());
