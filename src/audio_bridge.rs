@@ -156,6 +156,7 @@ impl AudioBridge {
         tx: mpsc::Sender<AudioEvent>,
         wake_tx: mpsc::UnboundedSender<WakeEvent>,
     ) -> anyhow::Result<Self> {
+        cleanup_stale_music_temps();
         let audio_config = AudioConfig {
             capture_device: config.capture_device.to_string(),
             playback_device: config.playback_device.to_string(),
@@ -527,19 +528,34 @@ impl AudioBridge {
             epoch
         );
         tokio::spawn(async move {
-            match download_music_bytes(&request.url).await {
+            let temp_path = music_temp_path(epoch);
+            let download_result = download_music_to_file(
+                &request.url,
+                &temp_path,
+                epoch,
+                play_epoch.clone(),
+            )
+            .await;
+            match download_result {
                 Ok(bytes) => {
                     log::info!(
-                        "Music downloaded: title=\"{}\" bytes={}",
+                        "Music downloaded: title=\"{}\" bytes={} temp={}",
                         request.title,
-                        bytes.len()
+                        bytes,
+                        temp_path.display()
                     );
                     let title = request.title.clone();
                     let music_active_thread = music_active.clone();
+                    let decode_path = temp_path.clone();
                     let spawn_res = std::thread::Builder::new()
                         .name("music-decode".into())
                         .spawn(move || {
-                            match decode_mp3_and_stream(bytes, epoch, play_tx, play_epoch) {
+                            match decode_mp3_file_and_stream(
+                                &decode_path,
+                                epoch,
+                                play_tx,
+                                play_epoch,
+                            ) {
                                 Ok(()) => log::info!(
                                     "Music playback finished: title=\"{}\"",
                                     title
@@ -550,14 +566,17 @@ impl AudioBridge {
                                     e
                                 ),
                             }
+                            let _ = std::fs::remove_file(&decode_path);
                             music_active_thread.store(false, Ordering::SeqCst);
                         });
                     if let Err(e) = spawn_res {
+                        let _ = std::fs::remove_file(&temp_path);
                         music_active_async.store(false, Ordering::SeqCst);
                         log::error!("Failed to spawn music decode thread: {}", e);
                     }
                 }
                 Err(e) => {
+                    let _ = std::fs::remove_file(&temp_path);
                     music_active_async.store(false, Ordering::SeqCst);
                     log::error!(
                         "Music download failed: title=\"{}\" url={} err={:#}",
@@ -572,8 +591,48 @@ impl AudioBridge {
 }
 
 const MAX_MUSIC_BYTES: usize = 24 * 1024 * 1024;
+const MUSIC_TEMP_PREFIX: &str = "xiaozhi_music_tmp_";
 
-async fn download_music_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+fn music_temp_dir() -> std::path::PathBuf {
+    // /tmp 在设备上是 58MB tmpfs 且常被占用到 90% 以上，不能放大文件；
+    // /data 有约 20MB 可用，同时声卡/库文件也在 /data，放这里最稳妥。
+    let data_dir = std::path::PathBuf::from("/data/xiaozhi");
+    if data_dir.is_dir() {
+        data_dir
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+fn music_temp_path(epoch: u64) -> std::path::PathBuf {
+    music_temp_dir().join(format!("{}{}.mp3", MUSIC_TEMP_PREFIX, epoch))
+}
+
+fn cleanup_stale_music_temps() {
+    let dir = music_temp_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(MUSIC_TEMP_PREFIX) {
+                let path = entry.path();
+                if std::fs::remove_file(&path).is_ok() {
+                    log::info!("Removed stale music temp file: {}", path.display());
+                }
+            }
+        }
+    }
+}
+
+/// 把音乐流式下载到磁盘临时文件，避免 320kbps 整首 10MB+ MP3 同时驻留
+/// 内存（响应体 + Vec 复制）触发设备 lowmemorykiller 杀掉进程。
+async fn download_music_to_file(
+    url: &str,
+    path: &std::path::Path,
+    epoch: u64,
+    play_epoch: Arc<AtomicU64>,
+) -> anyhow::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+
     if !url.starts_with("https://") && !url.starts_with("http://") {
         anyhow::bail!("Unsupported music URL scheme: {}", url);
     }
@@ -585,9 +644,9 @@ async fn download_music_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
         )
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(45))
+        .timeout(std::time::Duration::from_secs(120))
         .build()?;
-    let resp = client
+    let mut resp = client
         .get(url)
         .header("Accept", "*/*")
         .header("Referer", "https://music.163.com/")
@@ -606,23 +665,38 @@ async fn download_music_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
             anyhow::bail!("Music file too large: {} bytes", len);
         }
     }
-    let bytes = resp.bytes().await?;
-    if bytes.is_empty() {
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|e| anyhow::anyhow!("create music temp file {}: {}", path.display(), e))?;
+    let mut total: usize = 0;
+    let mut last_progress: usize = 0;
+    while let Some(chunk) = resp.chunk().await? {
+        if play_epoch.load(Ordering::SeqCst) != epoch {
+            anyhow::bail!("Music download superseded by newer epoch");
+        }
+        total += chunk.len();
+        if total > MAX_MUSIC_BYTES {
+            anyhow::bail!("Music file too large: {} bytes", total);
+        }
+        file.write_all(&chunk).await?;
+        if total - last_progress >= 2 * 1024 * 1024 {
+            last_progress = total;
+            log::info!("Music download progress: {} bytes", total);
+        }
+    }
+    file.flush().await?;
+    if total == 0 {
         anyhow::bail!("Empty music response body (missing User-Agent or redirect?)");
     }
-    if bytes.len() > MAX_MUSIC_BYTES {
-        anyhow::bail!("Music file too large: {} bytes", bytes.len());
-    }
-    Ok(bytes.to_vec())
+    Ok(total as u64)
 }
 
-fn decode_mp3_and_stream(
-    bytes: Vec<u8>,
+fn decode_mp3_file_and_stream(
+    path: &std::path::Path,
     epoch: u64,
     play_tx: mpsc::Sender<PlayPacket>,
     play_epoch: Arc<AtomicU64>,
 ) -> anyhow::Result<()> {
-    use std::io::Cursor;
     use symphonia::core::audio::{SampleBuffer, Signal};
     use symphonia::core::codecs::DecoderOptions;
     use symphonia::core::errors::Error as SymphoniaError;
@@ -631,8 +705,9 @@ fn decode_mp3_and_stream(
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
 
-    let cursor = Cursor::new(bytes);
-    let mss = MediaSourceStream::new(Box::new(cursor), MediaSourceStreamOptions::default());
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("open music temp file {}: {}", path.display(), e))?;
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     hint.with_extension("mp3");
     let probed = symphonia::default::get_probe()
