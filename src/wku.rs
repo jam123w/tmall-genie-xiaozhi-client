@@ -202,8 +202,11 @@ fn playback_active() -> bool {
 /// 撞上软限幅，ASR 反而识别成“有永波/小宝/孙5款门”等错句。
 /// 改为目标电平 AGC：把非播放期的语音块拉到约 2500 RMS，小声明音也够云端 VAD，
 /// 大声自动降增益避免削波失真；非语音段衰减到 0.30，避免底噪被放大成连续“语音”。
-const UPLOAD_TARGET_RMS: f32 = 2500.0;
-const UPLOAD_MAX_GAIN: f32 = 6.0;
+/// 依据历史日志反推：云端真正返回 STT 时上传 RMS 最低约 3087（误识别），正确识别“今天天气”
+/// 时为 4456~7606；v1.4.37 上传 RMS 只有 1750~2380，全部低于云端 VAD 触发线，因此不回答。
+/// 目标定在 5000，落在历史已验证可识别的 4000~6000 区间。
+const UPLOAD_TARGET_RMS: f32 = 5000.0;
+const UPLOAD_MAX_GAIN: f32 = 12.0;
 /// 非语音段压低上传电平，让云端 VAD 明确看到静音；否则高增益档环境底噪被当成连续语音，
 /// 云端既不触发识别/不返回 STT，还会在长时间噪声里偶尔幻觉出“还我。”这种词导致自己出声。
 const UPLOAD_IDLE_GAIN: f32 = 0.30;
@@ -258,9 +261,8 @@ pub fn set_capture_high_gain(enabled: bool) {
     }
     CAPTURE_GAIN_MODE.store(desired, Ordering::Relaxed);
     // 输入增益切换后重置噪声底/AGC，避免沿用另一档位下的底噪导致把环境噪声拉满。
-    // 高增益档实测静态环境底噪约 210~280 RMS，初值直接按 240 起算，
-    // 避免像原来从 190 缓慢爬升时把整段底噪放大量放大。
-    let floor = if enabled { 2400 } else { 450 };
+    // 高增益档实测安静时底噪约 160~220 RMS；初值按 200 起算，避免从 190 慢爬或从 240 偏高。
+    let floor = if enabled { 2000 } else { 450 };
     UPLOAD_NOISE_FLOOR_X10.store(floor, Ordering::Relaxed);
     UPLOAD_LEVEL_X10.store(floor, Ordering::Relaxed);
     UPLOAD_AGC_GAIN_X10.store(10, Ordering::Relaxed);
@@ -328,7 +330,7 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
             // 持续环境噪声略高于底噪时缓慢抬高，避免语音把噪声底一起带高
             floor = floor * 0.997 + level * 0.003;
         }
-        floor = floor.clamp(120.0, 330.0);
+        floor = floor.clamp(120.0, 240.0);
         UPLOAD_NOISE_FLOOR_X10.store((floor * 10.0) as u32, Ordering::Relaxed);
     }
     let gain = if playing {
@@ -361,13 +363,11 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
     } else {
         // 用平滑电平与当前块电平的较大值估计信号强度：起音快，避免大声起音时仍套用旧增益。
         let sig = level.max(rms * 0.85);
-        // 实测 SGP 底噪 ~35~60；轻声说话 1s RMS 约 100~150，正常说话 200~800。
-        // 高增益采集档下安静底噪约 170~210，正常说话约 300~560；
-        // 用 1.30/1.70 倍底噪作为过渡区，既不把底噪拉满，也能让正常音量进入完整 AGC。
-        // 门限明显高于底噪（1.45/1.90 倍）：高增益档底噪 210~280 时门限约 350~455 RMS，
-        // 静态底噪只做 0.30 衰减，真人语音（实测正常音量 350~800+）才打开 AGC 放大。
-        let gate_low = (floor * 1.45).max(90.0);
-        let gate_high = (floor * 1.90).max(125.0);
+        // 实测安静底噪 160~220，正常说话 SGP raw_rms 约 350~800。
+        // 安静时门限约 250/315（再与 rms*0.85 比较）：280~300 的环境噪声仍被 0.3 倍压掉，
+        // 389 这类正常音量能完整打开 AGC 到历史可识别的 4000+ RMS。
+        let gate_low = (floor * 1.30).max(90.0);
+        let gate_high = (floor * 1.65).max(125.0);
         let desired = if sig <= gate_low {
             UPLOAD_IDLE_GAIN
         } else {
@@ -379,12 +379,12 @@ extern "C" fn on_sgp(data: *const c_char, len: c_int, status: c_int) {
         let cur = UPLOAD_AGC_GAIN_X10.load(Ordering::Relaxed) as f32 / 10.0;
         let next = if desired > cur {
             // 快速起音，保留句首辅音
-            cur * 0.40 + desired * 0.60
+            cur * 0.25 + desired * 0.75
         } else {
             // 较快回落，句间底噪不长时间被放大
             cur * 0.55 + desired * 0.45
         }
-        .clamp(1.0, UPLOAD_MAX_GAIN);
+        .clamp(UPLOAD_IDLE_GAIN, UPLOAD_MAX_GAIN);
         UPLOAD_AGC_GAIN_X10.store((next * 10.0) as u32, Ordering::Relaxed);
         next
     };
