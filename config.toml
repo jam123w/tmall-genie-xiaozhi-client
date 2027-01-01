@@ -42,9 +42,9 @@ auto_listen = false
 # Hello消息参数
 [hello_message]
 format = "opus"
-sample_rate = 24000
+sample_rate = 16000
 channels = 1
-frame_duration = 20
+frame_duration = 60
 
 # MCP配置
 [mcp]
