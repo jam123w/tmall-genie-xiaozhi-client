@@ -200,10 +200,13 @@ static UPLOAD_AGC_GAIN_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 /// 播放期间 AEC 残余回声底噪（RMS*10），用于区分残余回声和真人插话/唤醒应答期间开口。
 static PLAY_ECHO_FLOOR_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900);
 
-/// 硬件麦克风增益模式：0=未初始化，1=待机/播放/唤醒（PGA1/PGA2=52），2=聆听采集（PGA1/PGA2=80）。
+/// 硬件麦克风增益模式：1=待机/播放/唤醒（PGA1/PGA2=52），2=聆听采集（PGA1/PGA2=80）。
 /// 注意不能直接写 mic_gain_set：驱动的 mic_gain_set 会把回声通道 PGA4 一并改成 24，
 /// 破坏原厂 AEC 参考增益；这里只写主麦 PGA1_setting / PGA2_setting，保持 PGA4=6 不变。
-static CAPTURE_GAIN_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 初始必须视为低增益：进程刚启动时 codec 尚未完成 I2C 初始化，此时不能调用 amixer
+/// 写 PGA（会与内核 tlv320_i2c_init_work 竞争/打断初始化导致麦克风数据全 0），
+/// 只有进入聆听窗口后才首次写 80，退出时再写回 52。
+static CAPTURE_GAIN_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 /// 切换主麦模拟 PGA 增益。52 是原厂默认值（保证唤醒灵敏度与播放期 AEC 标定不变），
 /// 80 是实测正常说话 SGP 电平约放大 4 倍（约 +12dB）的采样增益，仅在聆听/连续对话窗口启用。
