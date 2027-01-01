@@ -174,11 +174,13 @@ pub fn play_thread(
                             // 回退到实测正常的 60ms 名义延迟。
                             let nominal_delay = actual_rate as usize * 60 / 1000;
                             let delay_frames = if raw_delay > actual_rate as usize / 10 {
-                                log::warn!(
-                                    "异常 ALSA delay_frames={}（>100ms），按名义延迟 {} 帧排期 AEC 参考",
-                                    raw_delay,
-                                    nominal_delay
-                                );
+                                if ref_packets == 0 || ref_packets % 100 == 0 {
+                                    log::warn!(
+                                        "异常 ALSA delay_frames={}（>100ms），按名义延迟 {} 帧排期 AEC 参考",
+                                        raw_delay,
+                                        nominal_delay
+                                    );
+                                }
                                 nominal_delay
                             } else {
                                 raw_delay

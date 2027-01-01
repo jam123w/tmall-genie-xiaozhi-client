@@ -187,9 +187,17 @@ static LAST_SGP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// 与本地连续对话 VAD 因电平过低听不到人声。提示音已被 AEC 消到 ~10~50 RMS，
 /// 放大后仍低于噪声门限，不会重新触发误识。
 const UPLOAD_NOISE_GAIN: f32 = 2.0;
-const UPLOAD_SPEECH_GAIN: f32 = 12.0;
-const UPLOAD_GATE_LOW_RMS: f32 = 120.0;
-const UPLOAD_GATE_HIGH_RMS: f32 = 260.0;
+const UPLOAD_SPEECH_GAIN: f32 = 18.0;
+const UPLOAD_GATE_LOW_RMS: f32 = 110.0;
+const UPLOAD_GATE_HIGH_RMS: f32 = 220.0;
+
+/// 最近一个 32ms 块在增益前的 clean 能量（用于 TTS 播放期间的近端人声打断检测，
+/// 避免把 AEC 残余回声一起放大后误触发）。单位为 RMS*10 存成整数。
+static LAST_CLEAN_RAW_RMS_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn last_clean_raw_rms() -> f32 {
+    LAST_CLEAN_RAW_RMS_X10.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0
+}
 
 /// 把外部 AEC clean 的 16k 双麦 PCM（S16_LE）选优后送入 Opus 上行编码线程。
 ///
@@ -213,6 +221,7 @@ pub fn send_clean_pcm(left: &[i16], right: &[i16]) {
     }
     let chosen = if energy_r > energy_l { right } else { left };
     let rms = ((energy_l.max(energy_r) / n as f64).sqrt()) as f32;
+    LAST_CLEAN_RAW_RMS_X10.store((rms * 10.0) as u32, std::sync::atomic::Ordering::Relaxed);
     let gain = if rms <= UPLOAD_GATE_LOW_RMS {
         UPLOAD_NOISE_GAIN
     } else if rms >= UPLOAD_GATE_HIGH_RMS {

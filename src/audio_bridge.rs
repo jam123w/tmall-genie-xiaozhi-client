@@ -40,15 +40,49 @@ impl LocalSpeechVad {
     }
 
     /// 返回 Some(true) 表示语音开始，Some(false) 表示语音结束。
-    fn feed(&mut self, rms: f32) -> Option<bool> {
-        if !self.speaking {
-            if rms < 1000.0 {
-                self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
-                self.noise_floor = self.noise_floor.clamp(30.0, 900.0);
+    /// `barge_in=true` 时输入是增益前的原始 clean RMS：TTS 播放期间 AEC 残余回声
+    /// 约 150~300，而近端人声约 600+，用 420 下限区分，避免回声误打断。
+    fn feed(&mut self, rms: f32, barge_in: bool) -> Option<bool> {
+        if !barge_in {
+            if !self.speaking {
+                if rms < 1000.0 {
+                    self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
+                    self.noise_floor = self.noise_floor.clamp(30.0, 900.0);
+                }
+                // 上行链路带增益后，安静底噪约 250~400，正常说话约 800~1500；
+                // 用底噪 1.8 倍（下限 500）即可可靠检出低音量说话，又不被底噪波动误触发。
+                let threshold = (self.noise_floor * 1.8).max(500.0);
+                if rms > threshold {
+                    self.above_count = self.above_count.saturating_add(1);
+                    if self.above_count >= 3 {
+                        self.speaking = true;
+                        self.above_count = 0;
+                        self.below_count = 0;
+                        return Some(true);
+                    }
+                } else {
+                    self.above_count = 0;
+                }
+            } else {
+                let threshold = (self.noise_floor * 1.35).max(320.0);
+                if rms < threshold {
+                    self.below_count = self.below_count.saturating_add(1);
+                    if self.below_count >= 25 {
+                        self.speaking = false;
+                        self.above_count = 0;
+                        self.below_count = 0;
+                        return Some(false);
+                    }
+                } else {
+                    self.below_count = 0;
+                }
             }
-            // 上行链路带 4x 增益后，安静底噪约 250~400，正常说话约 800~1500；
-            // 用底噪 1.8 倍（下限 500）即可可靠检出低音量说话，又不被底噪波动误触发。
-            let threshold = (self.noise_floor * 1.8).max(500.0);
+        } else if !self.speaking {
+            if rms < 700.0 {
+                self.noise_floor = self.noise_floor * 0.95 + rms * 0.05;
+                self.noise_floor = self.noise_floor.clamp(20.0, 380.0);
+            }
+            let threshold = (self.noise_floor * 2.0).max(420.0);
             if rms > threshold {
                 self.above_count = self.above_count.saturating_add(1);
                 if self.above_count >= 3 {
@@ -61,10 +95,10 @@ impl LocalSpeechVad {
                 self.above_count = 0;
             }
         } else {
-            let threshold = (self.noise_floor * 1.35).max(320.0);
+            let threshold = (self.noise_floor * 1.5).max(300.0);
             if rms < threshold {
                 self.below_count = self.below_count.saturating_add(1);
-                if self.below_count >= 25 {
+                if self.below_count >= 15 {
                     self.speaking = false;
                     self.above_count = 0;
                     self.below_count = 0;
@@ -83,6 +117,7 @@ pub struct AudioBridge {
     play_tx: mpsc::Sender<PlayPacket>,
     play_epoch: Arc<AtomicU64>,
     local_vad_enabled: Arc<AtomicBool>,
+    barge_in_mode: Arc<AtomicBool>,
     opus_sample_rate: u32,
     opus_bitrate: i32,
 }
@@ -116,6 +151,7 @@ impl AudioBridge {
         let (play_tx, play_rx) = mpsc::channel::<PlayPacket>(100);
         let play_epoch = Arc::new(AtomicU64::new(0));
         let local_vad_enabled = Arc::new(AtomicBool::new(false));
+        let barge_in_mode = Arc::new(AtomicBool::new(false));
 
         log::info!(
             "AudioBridge: capture_device=\"{}\", playback_device=\"{}\", wakeword_enabled={}",
@@ -132,6 +168,7 @@ impl AudioBridge {
             let opus_bitrate = audio_config.opus_bitrate;
             let frame_ms = audio_config.encode_frame_duration_ms;
             let vad_enabled = local_vad_enabled.clone();
+            let barge_mode = barge_in_mode.clone();
             let _sgp_handle = std::thread::Builder::new()
                 .name("wku-sgp-opus".into())
                 .spawn(move || {
@@ -152,6 +189,7 @@ impl AudioBridge {
                     let frame_samples = encoder.input_frame_samples().max(1);
                     let mut pending: Vec<i16> = Vec::with_capacity(frame_samples * 3);
                     let mut local_vad = LocalSpeechVad::new();
+                    let mut last_barge_mode = false;
                     // 诊断：把进编码器的 16k SGP PCM 落盘（最多 6MB≈3 分钟），用于排查识别不准。
                     let mut dump = std::fs::File::create("/tmp/sgp_app.pcm").ok();
                     let mut dumped: usize = 0;
@@ -188,7 +226,17 @@ impl AudioBridge {
                             let sq: f64 = frame.iter().map(|&v| (v as f64) * (v as f64)).sum();
                             let frame_rms = (sq / frame.len().max(1) as f64).sqrt() as f32;
                             if vad_enabled.load(Ordering::Relaxed) {
-                                if let Some(is_start) = local_vad.feed(frame_rms) {
+                                let barge = barge_mode.load(Ordering::Relaxed);
+                                if barge != last_barge_mode {
+                                    local_vad.reset();
+                                    last_barge_mode = barge;
+                                }
+                                let vad_rms = if barge {
+                                    crate::wku::last_clean_raw_rms()
+                                } else {
+                                    frame_rms
+                                };
+                                if let Some(is_start) = local_vad.feed(vad_rms, barge) {
                                     let ev = if is_start {
                                         AudioCaptureEvent::SpeechStart
                                     } else {
@@ -256,6 +304,7 @@ impl AudioBridge {
             play_tx,
             play_epoch,
             local_vad_enabled,
+            barge_in_mode,
             opus_sample_rate: audio_config.opus_sample_rate,
             opus_bitrate: audio_config.opus_bitrate,
         })
@@ -267,6 +316,11 @@ impl AudioBridge {
         if prev != enabled {
             log::info!("Local follow-up VAD {}", if enabled { "enabled" } else { "disabled" });
         }
+    }
+
+    /// 设置本地 VAD 是否处于 TTS 播放期间的“打断检测”模式（输入改为原始 clean RMS）。
+    pub fn set_barge_in_mode(&self, enabled: bool) {
+        self.barge_in_mode.store(enabled, Ordering::SeqCst);
     }
 
     /// 唤醒应答语音的时长（毫秒），用于日志与诊断。

@@ -231,6 +231,8 @@ impl CoreController {
             self.audio_bridge.flush_playback();
             self.tts_playing = false;
             self.should_mute_mic = false;
+            self.audio_bridge.set_barge_in_mode(false);
+            self.audio_bridge.set_local_vad(false);
         } else if self.state != SystemState::Idle
             || self.listening_active
             || self.wake_verifying
@@ -425,6 +427,62 @@ impl CoreController {
         self.send_listen_command(&mode).await;
     }
 
+    /// TTS 播报期间本地打断检测命中近端人声：中止当前回复、清空播放缓冲、
+    /// 立刻转入监听并把刚才缓存的预录音频补发给云端。
+    async fn handle_tts_barge_in(&mut self) {
+        if self.listening_active
+            || self.rejected_reply
+            || self.wake_verifying
+            || crate::buttons::is_mic_muted()
+        {
+            return;
+        }
+        if !self.tts_playing && !self.should_mute_mic {
+            return;
+        }
+        log::info!("TTS barge-in: local speech detected during playback; interrupting and opening listening");
+        let session_id = self.current_session_id.as_deref().unwrap_or("");
+        let abort_cmd = format!(r#"{{"session_id":"{}","type":"abort"}}"#, session_id);
+        if let Err(e) = self.net_tx.send(NetCommand::SendText(abort_cmd)).await {
+            log::error!("Failed to send abort command: {}", e);
+        }
+        self.barge_in_pending = true;
+        self.audio_bridge.flush_playback();
+        self.tts_playing = false;
+        self.should_mute_mic = false;
+        self.audio_bridge.set_barge_in_mode(false);
+        self.audio_bridge.set_local_vad(false);
+        self.listening_active = true;
+        self.followup_arm_at = None;
+        self.followup_wait_until = None;
+        self.upload_sent_count = 0;
+        self.upload_drop_count = 0;
+        let now = Instant::now();
+        self.followup_until = Some(now + Duration::from_secs(12));
+        self.state = SystemState::Listening;
+        led::on();
+        self.broadcast_state();
+        if let Err(e) = self.gui_bridge.send_message(r#"{"state": 5}"#).await {
+            log::error!("Failed to send state 5 to GUI: {}", e);
+        }
+        let mode = self.config.wakeword.listen_mode.clone();
+        self.send_listen_command(&mode).await;
+
+        let preroll = std::mem::take(&mut self.preroll);
+        log::info!(
+            "TTS barge-in: flushing pre-roll ({} packets, {} ms)",
+            preroll.len(),
+            preroll.len() * 20
+        );
+        for pkt in preroll {
+            self.upload_sent_count += 1;
+            if let Err(e) = self.net_tx.send(NetCommand::SendBinary(pkt)).await {
+                log::error!("Failed to send barge-in pre-roll audio to NetLink: {}", e);
+                break;
+            }
+        }
+    }
+
     /// 连续对话：本地 VAD 在布防等待期间检出说话，才向云端开流并补发预录缓存。
     /// 对应原厂 `CloudASRManager` 的继续对话逻辑：等待期间缓存最近一小段音频，
     /// VAD 检出 speech start 后才请求网关并发送 `send cache`。
@@ -452,6 +510,7 @@ impl CoreController {
         }
         self.followup_arm_at = None;
         self.followup_wait_until = None;
+        self.audio_bridge.set_barge_in_mode(false);
         self.audio_bridge.set_local_vad(false);
         self.listening_active = true;
         self.should_mute_mic = false;
@@ -620,7 +679,10 @@ impl CoreController {
                         self.followup_arm_at = None;
                         self.followup_wait_until = None;
                         self.preroll.clear();
-                        self.audio_bridge.set_local_vad(false);
+                        // TTS 播放期间持续缓存最近 1.5s 预录，并用原始 clean RMS
+                        // 的打断检测捕捉用户的近端插话（不误把回声当人声）。
+                        self.audio_bridge.set_barge_in_mode(true);
+                        self.audio_bridge.set_local_vad(true);
                         led::off();
                         if self.state != SystemState::Speaking {
                             self.state = SystemState::Speaking;
@@ -638,6 +700,7 @@ impl CoreController {
                         self.followup_until = None;
                         self.followup_wait_until = None;
                         self.preroll.clear();
+                        self.audio_bridge.set_barge_in_mode(false);
                         self.audio_bridge.set_local_vad(false);
                         led::off();
                         self.state = SystemState::Idle;
@@ -741,7 +804,8 @@ impl CoreController {
             self.followup_arm_at = None;
             self.followup_wait_until = None;
             self.preroll.clear();
-            self.audio_bridge.set_local_vad(false);
+            self.audio_bridge.set_barge_in_mode(true);
+            self.audio_bridge.set_local_vad(true);
         }
         if self.state != SystemState::Speaking {
             led::off();
@@ -778,20 +842,26 @@ impl CoreController {
         self.clear_expired_rejection();
         match event {
             AudioEvent::SpeechStart => {
-                self.handle_local_speech_start().await;
+                if self.tts_playing || self.should_mute_mic {
+                    self.handle_tts_barge_in().await;
+                } else {
+                    self.handle_local_speech_start().await;
+                }
             }
             AudioEvent::SpeechEnd => {
                 log::debug!("Local VAD: speech ended");
             }
             AudioEvent::AudioData(data) => {
                 // 连续对话已布防：只在本地缓存环形预录，不向云端上传，等本地 VAD 检出说话。
-                if !self.listening_active
-                    && !self.tts_playing
-                    && !self.should_mute_mic
-                    && !self.rejected_reply
-                    && !crate::buttons::is_mic_muted()
-                {
-                    if self.followup_wait_until.is_some() || self.followup_arm_at.is_some() {
+                // TTS 播放期间同样缓存最近 1.5s：若本地打断检测识别到近端人声，
+                // 打断播报后可以直接补发这段预录，避免吞掉用户开口的前半句。
+                if !self.listening_active && !self.rejected_reply && !crate::buttons::is_mic_muted() {
+                    if self.tts_playing {
+                        self.preroll.push_back(data.clone());
+                        while self.preroll.len() > FOLLOWUP_PREROLL_PACKETS {
+                            self.preroll.pop_front();
+                        }
+                    } else if self.followup_wait_until.is_some() || self.followup_arm_at.is_some() {
                         let active = self
                             .followup_wait_until
                             .map(|until| Instant::now() < until)
@@ -878,6 +948,7 @@ impl CoreController {
                     self.followup_until = None;
                     self.followup_wait_until = Some(now + FOLLOWUP_WAIT_TIMEOUT);
                     // 保留参考安静后的预录，不在这里清空。
+                    self.audio_bridge.set_barge_in_mode(false);
                     self.audio_bridge.set_local_vad(true);
                     log::info!(
                         "Continuous dialog: follow-up VAD armed; waiting for speech (pre-roll={} packets, timeout={}s)",
