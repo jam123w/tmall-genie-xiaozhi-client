@@ -6,6 +6,7 @@ use crate::led;
 use crate::net_link::{NetCommand, NetEvent};
 use crate::protocol::ServerMessage;
 use crate::state_machine::SystemState;
+use crate::timer::{self, TimerCommand};
 use crate::volume;
 use crate::wakeword::WakeEvent;
 use serde_json;
@@ -21,6 +22,12 @@ use tokio::sync::broadcast;
 const FOLLOWUP_PREROLL_PACKETS: usize = 75;
 /// 连续对话等待用户说话的超时时间（届时回到 Idle，不向云端上传任何音频）。
 const FOLLOWUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct ScheduledTimer {
+    due: Instant,
+    label: String,
+}
 
 pub struct CoreController {
     state: SystemState,
@@ -63,6 +70,8 @@ pub struct CoreController {
     pending_music: Option<(MusicRequest, Instant)>,
     /// 本地音乐正在播放：期间不向云端上传，唤醒词可随时打断并回到聆听。
     music_playing: bool,
+    /// 本地定时器（“定时X分钟 / 定时到X点”），到点播放提醒音。
+    timers: Vec<ScheduledTimer>,
     config: Config,
     net_tx: mpsc::Sender<NetCommand>,
     audio_bridge: Arc<AudioBridge>,
@@ -102,6 +111,7 @@ impl CoreController {
             barge_in_pending: false,
             pending_music: None,
             music_playing: false,
+            timers: Vec::new(),
             config,
             net_tx,
             audio_bridge,
@@ -427,6 +437,60 @@ impl CoreController {
             Err(e) => log::error!("Bluetooth command '{}' failed: {}", cmd.label(), e),
         });
         self.complete_local_command(text, "Bluetooth command").await;
+    }
+
+    /// 本地拦截“定时X分钟 / 定时到几点 / 取消定时”等云端 STT 文本。
+    async fn handle_timer_command(&mut self, cmd: TimerCommand, text: &str) {
+        match cmd {
+            TimerCommand::Set { duration, label } => {
+                let due = Instant::now() + duration;
+                let secs = duration.as_secs();
+                self.timers.push(ScheduledTimer { due, label: label.clone() });
+                log::info!(
+                    "Timer command detected: \"{}\" -> set {}s ({} min), active timers={}",
+                    text,
+                    secs,
+                    secs / 60,
+                    self.timers.len()
+                );
+            }
+            TimerCommand::CancelAll => {
+                let count = self.timers.len();
+                self.timers.clear();
+                log::info!(
+                    "Timer cancel command detected: \"{}\" -> cleared {} timer(s)",
+                    text,
+                    count
+                );
+            }
+        }
+        self.complete_local_command(text, "Timer command").await;
+        self.audio_bridge.play_timer_confirm();
+    }
+
+    /// 主循环 tick 调用：到点的定时器触发本地提醒音。
+    async fn fire_due_timers(&mut self) {
+        let now = Instant::now();
+        let mut fired: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < self.timers.len() {
+            if now >= self.timers[i].due {
+                let timer = self.timers.remove(i);
+                fired.push(timer.label);
+            } else {
+                i += 1;
+            }
+        }
+        if fired.is_empty() {
+            return;
+        }
+        log::info!(
+            "Timer due: {} timer(s) fired: {:?}; playing alert chime",
+            fired.len(),
+            fired
+        );
+        self.complete_local_command("timer_due", "Timer due").await;
+        self.audio_bridge.play_timer_alert();
     }
 
     /// 本地控制命令收尾：中止当前云端会话、停止本地播放并回到 Idle。
@@ -848,6 +912,15 @@ impl CoreController {
                         self.handle_bluetooth_command(cmd, &text_content).await;
                         return;
                     }
+                    let now_tod = if text_content.contains('点') {
+                        timer::local_time_secs()
+                    } else {
+                        None
+                    };
+                    if let Some(cmd) = timer::parse_timer_command(&text_content, now_tod) {
+                        self.handle_timer_command(cmd, &text_content).await;
+                        return;
+                    }
                     // 新一轮用户语音已经到达，旧播报的拦截解除，后面的 TTS 属于新回复。
                     self.barge_in_pending = false;
                     self.drop_tts_audio_until_start = false;
@@ -1042,6 +1115,7 @@ impl CoreController {
     /// 主循环 100ms 周期 tick：处理连续对话的延迟开窗与超时关窗。
     pub async fn tick(&mut self) {
         let now = Instant::now();
+        self.fire_due_timers().await;
         self.clear_expired_rejection();
         if !self.tts_playing {
             let playback_busy = self.audio_bridge.is_playback_busy();

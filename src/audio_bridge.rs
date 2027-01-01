@@ -10,6 +10,8 @@ use std::sync::Arc;
 /// 直接使用 ALSA 目标格式，避免提示音走 Opus 编解码和实时分帧编码引入额外延迟。
 const WAKE_ACK_1_PCM: &[u8] = include_bytes!("../assets/wake_ack_1_48k.pcm");
 const WAKE_ACK_2_PCM: &[u8] = include_bytes!("../assets/wake_ack_2_48k.pcm");
+const TIMER_CONFIRM_PCM: &[u8] = include_bytes!("../assets/timer_confirm_48k.pcm");
+const TIMER_ALERT_PCM: &[u8] = include_bytes!("../assets/timer_alert_48k.pcm");
 const WAKE_ACK_SAMPLE_RATE: u32 = 48000;
 const WAKE_ACK_CHANNELS: u16 = 2;
 const WAKE_ACK_CHUNK_MS: u64 = 20;
@@ -430,18 +432,38 @@ impl AudioBridge {
         let slot = self.wake_ack_index.fetch_add(1, Ordering::SeqCst);
         let pcm = if slot % 2 == 0 { WAKE_ACK_1_PCM } else { WAKE_ACK_2_PCM };
         log::info!("Wake prompt voice #{} ({} bytes)", slot % 2 + 1, pcm.len());
+        self.play_local_pcm(pcm, "wake-ack", false);
+    }
+
+    /// 定时器设置/取消成功后的短提示音（不抢占当前 epoch）。
+    pub fn play_timer_confirm(&self) {
+        log::info!("Playing timer confirmation tone ({} bytes)", TIMER_CONFIRM_PCM.len());
+        self.play_local_pcm(TIMER_CONFIRM_PCM, "timer-confirm", false);
+    }
+
+    /// 定时时间到：接管当前播放并播放三连提醒音。
+    pub fn play_timer_alert(&self) {
+        log::info!("Playing timer alert chime ({} bytes)", TIMER_ALERT_PCM.len());
+        self.play_local_pcm(TIMER_ALERT_PCM, "timer-alert", true);
+    }
+
+    fn play_local_pcm(&self, pcm: &'static [u8], thread_name: &str, take_over: bool) {
         let play_tx = self.play_tx.clone();
         let play_epoch = self.play_epoch.clone();
-        let epoch = play_epoch.load(Ordering::SeqCst);
+        let epoch = if take_over {
+            play_epoch.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            play_epoch.load(Ordering::SeqCst)
+        };
         let spawned = std::thread::Builder::new()
-            .name("wake-ack-sender".into())
+            .name(format!("{}-sender", thread_name))
             .spawn(move || {
                 let frames_per_chunk =
                     (WAKE_ACK_SAMPLE_RATE as usize * WAKE_ACK_CHUNK_MS as usize / 1000).max(1);
                 let bytes_per_chunk = frames_per_chunk * WAKE_ACK_CHANNELS as usize * 2;
                 for chunk in pcm.chunks(bytes_per_chunk) {
                     if play_epoch.load(Ordering::SeqCst) != epoch {
-                        log::info!("Wake prompt interrupted by newer playback epoch");
+                        log::info!("Local PCM playback interrupted by newer epoch");
                         return;
                     }
                     let mut samples = Vec::with_capacity(chunk.len() / 2);
@@ -457,13 +479,13 @@ impl AudioBridge {
                         },
                     };
                     if play_tx.blocking_send(packet).is_err() {
-                        log::warn!("播放唤醒应答语音失败: 播放队列已关闭");
+                        log::warn!("播放本地 PCM 失败: 播放队列已关闭");
                         return;
                     }
                 }
             });
         if let Err(e) = spawned {
-            log::warn!("唤醒应答播放线程创建失败: {}", e);
+            log::warn!("本地 PCM 播放线程创建失败: {}", e);
         }
     }
 

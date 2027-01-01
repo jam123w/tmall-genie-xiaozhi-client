@@ -13,6 +13,7 @@ mod orig_fespl;
 mod net_link;
 mod protocol;
 mod state_machine;
+mod timer;
 mod volume;
 mod wakeword;
 mod wifi_provision;
